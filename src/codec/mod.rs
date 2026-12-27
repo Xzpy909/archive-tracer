@@ -2,6 +2,7 @@
 
 pub(crate) mod bcj2;
 pub(crate) mod bzip2;
+pub(crate) mod deflate;
 pub(crate) mod filter;
 pub(crate) mod huffman;
 pub(crate) mod inflate;

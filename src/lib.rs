@@ -40,9 +40,12 @@ mod error;
 mod extract;
 mod format;
 mod source;
+mod zip_writer;
 
 pub use archive::{Archive, Format, Walk};
 pub use entry::{Entry, EntryKind};
 pub use error::{Error, Result};
 pub use extract::{ExtractOptions, ExtractReport, SkipReason};
+pub use codec::deflate::Profile;
 pub use source::Limits;
+pub use zip_writer::{FileOptions, ZipWriter};
