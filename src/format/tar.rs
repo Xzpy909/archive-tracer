@@ -181,6 +181,15 @@ fn time(value: &[u8]) -> Option<SystemTime> {
     unix_time(seconds, nanos)
 }
 
+/// Where reading is in a file with holes.
+struct Sparse {
+    /// What is left of the map behind `part`.
+    map: std::vec::IntoIter<(u64, u64)>,
+    part: (u64, u64),
+    pos: u64,
+    size: u64,
+}
+
 pub(crate) struct TarCursor {
     src: TarSource,
     budget: Budget,
@@ -188,8 +197,7 @@ pub(crate) struct TarCursor {
     /// How much data of the current entry is left, and the padding behind it.
     left: u64,
     padding: u64,
-    /// For files with holes: what is left of the map, the position in the file, and its size.
-    sparse: Option<(std::vec::IntoIter<(u64, u64)>, (u64, u64), u64, u64)>,
+    sparse: Option<Sparse>,
     done: bool,
 }
 
@@ -403,7 +411,12 @@ impl TarCursor {
             if let Some((map, full_size)) = sparse {
                 self.check_map(&map, full_size)?;
                 e.size = Some(full_size);
-                self.sparse = Some((map.into_iter(), (0, 0), 0, full_size));
+                self.sparse = Some(Sparse {
+                    map: map.into_iter(),
+                    part: (0, 0),
+                    pos: 0,
+                    size: full_size,
+                });
             }
         }
         Ok(e)
@@ -453,15 +466,21 @@ impl Cursor for TarCursor {
     }
 
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        let Some((map, part, pos, full_size)) = &mut self.sparse else {
+        let Some(Sparse {
+            map,
+            part,
+            pos,
+            size,
+        }) = &mut self.sparse
+        else {
             return self.read_data(out);
         };
-        while *pos == part.0 + part.1 && *pos < *full_size {
+        while *pos == part.0 + part.1 && *pos < *size {
             // At the end of the map, only a hole can follow.
             match map.next() {
                 Some(next) => *part = next,
                 None => {
-                    *part = (*full_size, 0);
+                    *part = (*size, 0);
                     break;
                 }
             }
@@ -484,8 +503,8 @@ impl Cursor for TarCursor {
             return Ok(n);
         }
         let n = self.read_data(out)?;
-        if let Some((_, _, pos, _)) = &mut self.sparse {
-            *pos += n as u64;
+        if let Some(s) = &mut self.sparse {
+            s.pos += n as u64;
         }
         Ok(n)
     }
