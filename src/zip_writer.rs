@@ -142,7 +142,12 @@ impl<W: Write + Seek> ZipWriter<W> {
     }
 
     /// Adds a file with all data that `data` gives. Returns the size of the data.
-    pub fn add_file(&mut self, path: &str, options: &FileOptions, mut data: impl Read) -> Result<u64> {
+    pub fn add_file(
+        &mut self,
+        path: &str,
+        options: &FileOptions,
+        mut data: impl Read,
+    ) -> Result<u64> {
         self.start_file(path, options)?;
         let mut buf = vec![0; 1 << 16];
         let mut size = 0;
@@ -167,28 +172,50 @@ impl<W: Write + Seek> ZipWriter<W> {
 
     /// Starts a file. Its data is what is written to this `ZipWriter` until the next entry.
     pub fn start_file(&mut self, path: &str, options: &FileOptions) -> Result<()> {
-        self.begin(path, 0o100000 | options.mode.unwrap_or(0o644) & 0o7777, options)
+        self.begin(
+            path,
+            0o100000 | options.mode.unwrap_or(0o644) & 0o7777,
+            options,
+        )
     }
 
     /// Adds a folder. This is only necessary for folders that are empty, or to keep their details.
     pub fn add_directory(&mut self, path: &str, options: &FileOptions) -> Result<()> {
         let path = format!("{}/", path.strip_suffix('/').unwrap_or(path));
-        let options = FileOptions { profile: Profile::Stored, size: None, ..options.clone() };
-        self.begin(&path, 0o040000 | options.mode.unwrap_or(0o755) & 0o7777, &options)?;
+        let options = FileOptions {
+            profile: Profile::Stored,
+            size: None,
+            ..options.clone()
+        };
+        self.begin(
+            &path,
+            0o040000 | options.mode.unwrap_or(0o755) & 0o7777,
+            &options,
+        )?;
         self.end_file()
     }
 
     /// Adds a link. The target is relative to the folder of the link.
     pub fn add_symlink(&mut self, path: &str, target: &str, options: &FileOptions) -> Result<()> {
-        let options = FileOptions { profile: Profile::Stored, size: None, ..options.clone() };
-        self.begin(path, 0o120000 | options.mode.unwrap_or(0o777) & 0o7777, &options)?;
+        let options = FileOptions {
+            profile: Profile::Stored,
+            size: None,
+            ..options.clone()
+        };
+        self.begin(
+            path,
+            0o120000 | options.mode.unwrap_or(0o777) & 0o7777,
+            &options,
+        )?;
         self.write_data(target.as_bytes())?;
         self.end_file()
     }
 
     fn check(&self) -> Result<()> {
         if self.is_broken {
-            return Err(Error::InvalidInput("the archive is not complete after an earlier error".into()));
+            return Err(Error::InvalidInput(
+                "the archive is not complete after an earlier error".into(),
+            ));
         }
         Ok(())
     }
@@ -203,11 +230,15 @@ impl<W: Write + Seek> ZipWriter<W> {
             && !path.contains(['\0', '\\'])
             && name.split('/').all(|p| !matches!(p, "" | "." | ".."));
         if !is_valid {
-            return Err(Error::InvalidInput(format!("{path:?} is not a possible path in a ZIP archive")));
+            return Err(Error::InvalidInput(format!(
+                "{path:?} is not a possible path in a ZIP archive"
+            )));
         }
         // A file and a folder cannot have the same name either.
         if !self.paths.insert(name.to_owned()) {
-            return Err(Error::InvalidInput(format!("{path:?} is in the archive already")));
+            return Err(Error::InvalidInput(format!(
+                "{path:?} is in the archive already"
+            )));
         }
         let is_packed = options.profile != Profile::Stored;
         if is_packed {
@@ -247,7 +278,10 @@ impl<W: Write + Seek> ZipWriter<W> {
         // Until everything went well, this is not a complete archive.
         self.is_broken = true;
         if c.expected_size.is_some_and(|s| s < c.record.size) {
-            return Err(Error::InvalidInput(format!("{:?} is larger than announced", c.record.path)));
+            return Err(Error::InvalidInput(format!(
+                "{:?} is larger than announced",
+                c.record.path
+            )));
         }
         let before = c.held.len();
         match &mut self.deflate {
@@ -287,7 +321,10 @@ impl<W: Write + Seek> ZipWriter<W> {
         };
         self.is_broken = true;
         if c.expected_size.is_some_and(|s| s != c.record.size) {
-            return Err(Error::InvalidInput(format!("{:?} is smaller than announced", c.record.path)));
+            return Err(Error::InvalidInput(format!(
+                "{:?} is smaller than announced",
+                c.record.path
+            )));
         }
         if c.record.size == 0 {
             c.record.is_packed = false;
@@ -300,7 +337,8 @@ impl<W: Write + Seek> ZipWriter<W> {
             self.flush_held()?;
             if let Some(c) = &self.current {
                 let end = self.start + self.pos;
-                self.out.seek(SeekFrom::Start(self.start + c.record.start))?;
+                self.out
+                    .seek(SeekFrom::Start(self.start + c.record.start))?;
                 self.out.write_all(&local_header(&c.record))?;
                 self.out.seek(SeekFrom::Start(end))?;
             }
@@ -390,13 +428,18 @@ impl Record {
         // The mark for UTF-8.
         put16(b, if self.path.is_ascii() { 0 } else { 1 << 11 });
         put16(b, if self.is_packed { 8 } else { 0 });
-        put32(b, to_dos_time(self.modified.unwrap_or(SystemTime::UNIX_EPOCH)));
+        put32(
+            b,
+            to_dos_time(self.modified.unwrap_or(SystemTime::UNIX_EPOCH)),
+        );
         put32(b, self.crc);
     }
 
     /// The time in UTC, which the normal field does not have.
     fn time(&self, b: &mut Vec<u8>) {
-        let seconds = self.modified.and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok());
+        let seconds = self
+            .modified
+            .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok());
         if let Some(s) = seconds.and_then(|s| i32::try_from(s.as_secs()).ok()) {
             put16(b, 0x5455);
             put16(b, 5);

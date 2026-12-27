@@ -63,7 +63,7 @@ impl Check {
         }
     }
 
-    fn is_right(self, expected: &[u8]) -> bool {
+    fn matches(self, expected: &[u8]) -> bool {
         match self {
             Check::Crc32(c) => c.to_le_bytes() == expected,
             Check::Crc64(c) => c.to_le_bytes() == expected,
@@ -183,9 +183,21 @@ impl<R: Read> Xz<R> {
             return unsupported("unknown flags in an xz file");
         }
         let mut rest = header[2..].iter();
-        let mut next = || rest.next().copied().ok_or(Error::Corrupt("wrong header of an xz block"));
-        let packed = if flags & 0x40 != 0 { Some(number(&mut next)?) } else { None };
-        let unpacked = if flags & 0x80 != 0 { Some(number(&mut next)?) } else { None };
+        let mut next = || {
+            rest.next()
+                .copied()
+                .ok_or(Error::Corrupt("wrong header of an xz block"))
+        };
+        let packed = if flags & 0x40 != 0 {
+            Some(number(&mut next)?)
+        } else {
+            None
+        };
+        let unpacked = if flags & 0x80 != 0 {
+            Some(number(&mut next)?)
+        } else {
+            None
+        };
         let mut filters = Vec::new();
         let mut dictionary = None;
         for _ in 0..=flags & 3 {
@@ -230,18 +242,33 @@ impl<R: Read> Xz<R> {
             return unsupported("unknown fields in an xz file");
         }
         let window = Window::new(dictionary, self.max_memory)?;
-        let mut chain =
-            Chain::Lzma2(Box::new(Decoded::new(Lzma2Decoder::new(input), window)));
+        let mut chain = Chain::Lzma2(Box::new(Decoded::new(Lzma2Decoder::new(input), window)));
         for f in filters.into_iter().rev() {
             chain = Chain::Filtered(Box::new(Filtered::new(chain, f)));
         }
         let header_size = header_size as u64;
         let check = Check::new(self.check);
-        Ok(Block { chain, check, start, header_size, packed, unpacked, size: 0 })
+        Ok(Block {
+            chain,
+            check,
+            start,
+            header_size,
+            packed,
+            unpacked,
+            size: 0,
+        })
     }
 
     fn block_end(&mut self, block: Block<R>) -> Result<Input<R>> {
-        let Block { chain, check, start, header_size, packed, unpacked, size } = block;
+        let Block {
+            chain,
+            check,
+            start,
+            header_size,
+            packed,
+            unpacked,
+            size,
+        } = block;
         let mut input = chain.into_input();
         let total = input.consumed() - start;
         if packed.is_some_and(|p| p != total - header_size) || unpacked.is_some_and(|u| u != size) {
@@ -255,7 +282,7 @@ impl<R: Read> Xz<R> {
         let mut expected = [0; 64];
         let expected = &mut expected[..check_size(self.check)];
         input.exact(expected)?;
-        if !check.is_right(expected) {
+        if !check.matches(expected) {
             return Err(Error::Checksum);
         }
         self.blocks.push((total + expected.len() as u64, size));
@@ -279,7 +306,7 @@ impl<R: Read> Xz<R> {
                 is_right &= number(|| next(input))? == unpacked;
             }
         }
-        while is_right && (input.consumed() - start) % 4 != 0 {
+        while is_right && !(input.consumed() - start).is_multiple_of(4) {
             is_right &= next(input)? == 0;
         }
         self.blocks.clear();

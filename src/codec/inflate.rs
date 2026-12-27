@@ -87,11 +87,15 @@ fn build(
     table.resize(1 << bits, INVALID | bits);
     let first_mask = (1u32 << bits) - 1;
     let codes = |mut next: [u32; 16]| {
-        lengths.iter().enumerate().filter(|(_, l)| **l > 0).map(move |(symbol, &len)| {
-            let code = next[len as usize];
-            next[len as usize] += 1;
-            (symbol, len as u32, code.reverse_bits() >> (32 - len as u32))
-        })
+        lengths
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| **l > 0)
+            .map(move |(symbol, &len)| {
+                let code = next[len as usize];
+                next[len as usize] += 1;
+                (symbol, len as u32, code.reverse_bits() >> (32 - len as u32))
+            })
     };
     // First find out how large the further tables must be.
     let mut sub_bits = [0u8; 1 << LITLEN_BITS];
@@ -198,15 +202,18 @@ impl<R: Read> Inflate<R> {
 
     fn tables(&mut self, litlen: &[u8], dist: &[u8]) -> Result<()> {
         let d64 = self.deflate64;
-        build(&mut self.litlen, LITLEN_BITS, litlen, |s| litlen_entry(s, d64))?;
+        build(&mut self.litlen, LITLEN_BITS, litlen, |s| {
+            litlen_entry(s, d64)
+        })?;
         build(&mut self.dist, DIST_BITS, dist, |s| dist_entry(s, d64))?;
         self.state = State::Codes;
         Ok(())
     }
 
     fn dynamic(&mut self) -> Result<()> {
-        const ORDER: [usize; 19] =
-            [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+        const ORDER: [usize; 19] = [
+            16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+        ];
         let litlens = self.bits.take(5)? as usize + 257;
         let dists = self.bits.take(5)? as usize + 1;
         let n = self.bits.take(4)? as usize + 4;
@@ -340,7 +347,11 @@ impl<R: Read> Decode for Inflate<R> {
                 State::Done => return Ok(true),
             };
             if block_ended {
-                self.state = if self.last { State::Done } else { State::Header };
+                self.state = if self.last {
+                    State::Done
+                } else {
+                    State::Header
+                };
             }
         }
         Ok(false)

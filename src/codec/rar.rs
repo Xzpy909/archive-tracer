@@ -20,7 +20,10 @@ enum FilterKind {
     /// The number of channels.
     Delta(usize),
     /// Targets of calls, and of jumps too if this is true.
-    X86 { jumps: bool, wraps: bool },
+    X86 {
+        jumps: bool,
+        wraps: bool,
+    },
     Arm,
     Itanium,
     /// The width of the picture in bytes, and the position of the red byte.
@@ -44,7 +47,13 @@ impl Filter {
             FilterKind::Delta(channels) => *data = delta(data, channels),
             FilterKind::X86 { jumps, wraps } => x86(data, offset, jumps, wraps),
             FilterKind::Arm => {
-                for (i, b) in data.chunks_exact_mut(4).enumerate().filter(|(_, b)| b[3] == 0xEB) {
+                for (i, b) in data
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .enumerate()
+                    .filter(|(_, b)| b[3] == 0xEB)
+                {
                     let v = u32::from_le_bytes([b[0], b[1], b[2], 0]);
                     let v = v.wrapping_sub(offset.wrapping_add(4 * i as u32) / 4);
                     b[..3].copy_from_slice(&v.to_le_bytes()[..3]);
@@ -98,11 +107,21 @@ fn x86(data: &mut [u8], offset: u32, jumps: bool, wraps: bool) {
 fn itanium(data: &mut [u8], offset: u32) {
     const SLOTS: [u8; 16] = [4, 4, 6, 6, 0, 0, 7, 7, 4, 4, 0, 0, 4, 4, 0, 0];
     let bundles = data.len().saturating_sub(21).div_ceil(16);
-    for (n, b) in data.chunks_exact_mut(16).take(bundles).enumerate() {
+    for (n, b) in data
+        .as_chunks_mut::<16>()
+        .0
+        .iter_mut()
+        .take(bundles)
+        .enumerate()
+    {
         let kind = b[0] & 31;
-        let slots = if kind >= 16 { SLOTS[kind as usize - 16] } else { 0 };
+        let slots = if kind >= 16 {
+            SLOTS[kind as usize - 16]
+        } else {
+            0
+        };
         for slot in (0..3).filter(|s| slots >> s & 1 == 1) {
-            let mut v = u128::from_le_bytes((&*b).try_into().expect("16 bytes"));
+            let mut v = u128::from_le_bytes(*b);
             let bit = slot * 41 + 5;
             if v >> (bit + 37) & 15 == 5 {
                 let mask = 0xF_FFFFu128 << (bit + 13);
@@ -164,7 +183,15 @@ fn audio(data: &[u8], channels: usize) -> Vec<u8> {
             last_delta = b.wrapping_sub(previous) as i8 as i32;
             previous = b;
             let x = (x as i8 as i32) << 3;
-            let tries = [x, x - d[0], x + d[0], x - d[1], x + d[1], x - d[2], x + d[2]];
+            let tries = [
+                x,
+                x - d[0],
+                x + d[0],
+                x - d[1],
+                x + d[1],
+                x - d[2],
+                x + d[2],
+            ];
             for (e, t) in errors.iter_mut().zip(tries) {
                 *e += t.unsigned_abs();
             }
@@ -218,7 +245,8 @@ impl Common {
 
     #[inline(always)]
     fn copy(&mut self, distance: u64, len: usize) -> Result<()> {
-        self.window.copy(usize::try_from(distance).unwrap_or(0), len)
+        self.window
+            .copy(usize::try_from(distance).unwrap_or(0), len)
     }
 
     #[inline(always)]
@@ -387,7 +415,9 @@ impl<R: Read> Unpacker<R> {
                     }
                     continue;
                 }
-                data = &data[..data.len().min(usize::try_from(f.start - start).unwrap_or(usize::MAX))];
+                data = &data[..data
+                    .len()
+                    .min(usize::try_from(f.start - start).unwrap_or(usize::MAX))];
             }
             if data.is_empty() {
                 if self.held.is_empty() {
@@ -449,11 +479,19 @@ fn read_lengths<R: Read>(
         b.refill()?;
         let s = b.symbol(&code)?;
         if s < 16 {
-            lengths[i] = if is_relative { (lengths[i] + s as u8) & 15 } else { s as u8 };
+            lengths[i] = if is_relative {
+                (lengths[i] + s as u8) & 15
+            } else {
+                s as u8
+            };
             i += 1;
             continue;
         }
-        let n = if s % 2 == 0 { 3 + b.bits(3) } else { 11 + b.bits(7) } as usize;
+        let n = if s % 2 == 0 {
+            3 + b.bits(3)
+        } else {
+            11 + b.bits(7)
+        } as usize;
         let value = match s {
             16 | 17 if i == 0 => return corrupt("nothing to repeat"),
             16 | 17 => lengths[i - 1],
@@ -499,7 +537,12 @@ struct Method50 {
 
 impl Method50 {
     fn new() -> Self {
-        Method50 { codes: None, block_end: None, is_last: false, version70: false }
+        Method50 {
+            codes: None,
+            block_end: None,
+            is_last: false,
+            version70: false,
+        }
     }
 
     fn block<R: Read>(&mut self, b: &mut MsbReader<R>) -> Result<()> {
@@ -614,8 +657,14 @@ impl Method for Method50 {
                     let len = filter_number50(b)?;
                     let kind = match b.take(3)? {
                         0 => FilterKind::Delta(b.take(5)? as usize + 1),
-                        1 => FilterKind::X86 { jumps: false, wraps: true },
-                        2 => FilterKind::X86 { jumps: true, wraps: true },
+                        1 => FilterKind::X86 {
+                            jumps: false,
+                            wraps: true,
+                        },
+                        2 => FilterKind::X86 {
+                            jumps: true,
+                            wraps: true,
+                        },
                         3 => FilterKind::Arm,
                         _ => return unsupported("unknown RAR filter"),
                     };
@@ -664,8 +713,16 @@ const DISTANCES29: [(u32, u8); DISTANCE29] = {
     t
 };
 
-const SHORT29: [(u8, u8); 8] =
-    [(0, 2), (4, 2), (8, 3), (16, 4), (32, 5), (64, 6), (128, 6), (192, 6)];
+const SHORT29: [(u8, u8); 8] = [
+    (0, 2),
+    (4, 2),
+    (8, 3),
+    (16, 4),
+    (32, 5),
+    (64, 6),
+    (128, 6),
+    (192, 6),
+];
 
 /// The method of RAR 3 and 4.
 struct Method29 {
@@ -765,7 +822,11 @@ impl Method29 {
     fn ppmd_block<R: Read>(&mut self, b: &mut MsbReader<R>) -> Result<()> {
         let input = b.align()?;
         let flags = input.byte()?;
-        let memory = if flags & 0x20 != 0 { Some((input.byte()? as u32 + 1) << 20) } else { None };
+        let memory = if flags & 0x20 != 0 {
+            Some((input.byte()? as u32 + 1) << 20)
+        } else {
+            None
+        };
         if flags & 0x40 != 0 {
             self.escape = input.byte()?;
         }
@@ -841,7 +902,9 @@ impl Method29 {
             if size == 0 || size >= 1 << 16 {
                 return corrupt("wrong size of a RAR filter");
             }
-            let code = (0..size).map(|_| b.take(8).map(|b| b as u8)).collect::<Result<Vec<_>>>()?;
+            let code = (0..size)
+                .map(|_| b.take(8).map(|b| b as u8))
+                .collect::<Result<Vec<_>>>()?;
             self.programs.push((Program::from_code(&code)?, 0));
         }
         self.programs[index].1 = len;
@@ -850,7 +913,10 @@ impl Method29 {
         }
         let channels = registers[0] as usize;
         let kind = match self.programs[index].0 {
-            Program::X86(jumps) => FilterKind::X86 { jumps, wraps: false },
+            Program::X86(jumps) => FilterKind::X86 {
+                jumps,
+                wraps: false,
+            },
             Program::Itanium => FilterKind::Itanium,
             Program::Delta | Program::Audio if channels == 0 || channels > 1024 => {
                 return corrupt("a RAR filter with wrong settings");
@@ -873,7 +939,9 @@ impl Method29 {
             return corrupt("PPMd data without a start");
         };
         let mut rc = RarInput(range, &mut b.input);
-        model.decode(&mut rc)?.ok_or(Error::Corrupt("PPMd data ends too early"))
+        model
+            .decode(&mut rc)?
+            .ok_or(Error::Corrupt("PPMd data ends too early"))
     }
 
     /// Unpacks a byte or a match.
@@ -1025,7 +1093,10 @@ mod tests {
     #[test]
     fn targets_far_into_a_file() {
         let offset = 0x0157_0000;
-        for (wraps, target) in [(false, 0x40u32.wrapping_sub(offset + 1)), (true, 0x40u32.wrapping_sub(0x57_0001))] {
+        for (wraps, target) in [
+            (false, 0x40u32.wrapping_sub(offset + 1)),
+            (true, 0x40u32.wrapping_sub(0x57_0001)),
+        ] {
             let mut data = [0xE8, 0x40, 0, 0, 0, 0];
             x86(&mut data, offset, false, wraps);
             assert_eq!(data[1..5], target.to_le_bytes());

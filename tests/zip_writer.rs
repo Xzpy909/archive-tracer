@@ -7,7 +7,10 @@ use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::time::{Duration, SystemTime};
 
 fn read(zip: Vec<u8>) -> Vec<(Entry, Vec<u8>)> {
-    let mut walk = Archive::from_reader(Cursor::new(zip), Limits::default()).unwrap().walk().unwrap();
+    let mut walk = Archive::from_reader(Cursor::new(zip), Limits::default())
+        .unwrap()
+        .walk()
+        .unwrap();
     let mut all = Vec::new();
     while let Some(e) = walk.next_entry().unwrap() {
         let e = e.clone();
@@ -31,12 +34,19 @@ fn all_profiles() {
     ] {
         let mut zip = ZipWriter::new(Cursor::new(Vec::new())).unwrap();
         for (path, data) in common::files() {
-            zip.add_file(path, &FileOptions::default().profile(p), &data[..]).unwrap();
+            zip.add_file(path, &FileOptions::default().profile(p), &data[..])
+                .unwrap();
         }
         let zip = zip.finish().unwrap().into_inner();
         sizes.push(zip.len());
         let files: Vec<_> = read(zip).into_iter().map(|(e, d)| (e.path, d)).collect();
-        assert!(files == common::files().into_iter().map(|(p, d)| (p.to_owned(), d)).collect::<Vec<_>>());
+        assert!(
+            files
+                == common::files()
+                    .into_iter()
+                    .map(|(p, d)| (p.to_owned(), d))
+                    .collect::<Vec<_>>()
+        );
     }
     assert!(sizes.is_sorted_by(|a, b| a >= b), "{sizes:?}");
 }
@@ -46,21 +56,38 @@ fn details_of_entries() {
     let time = SystemTime::UNIX_EPOCH + Duration::from_secs(common::TIME + 1);
     let options = FileOptions::default().modified(time);
     let mut zip = ZipWriter::new(Cursor::new(Vec::new())).unwrap();
-    zip.add_directory("Moonforge", &options.clone().mode(0o700)).unwrap();
-    zip.add_symlink("Moonforge/link", "../run", &options).unwrap();
+    zip.add_directory("Moonforge", &options.clone().mode(0o700))
+        .unwrap();
+    zip.add_symlink("Moonforge/link", "../run", &options)
+        .unwrap();
     zip.start_file("run", &options.clone().mode(0o755)).unwrap();
     write!(zip, "one ").unwrap();
     write!(zip, "two").unwrap();
-    zip.add_file("žltá", &FileOptions::default(), &b""[..]).unwrap();
+    zip.add_file("žltá", &FileOptions::default(), &b""[..])
+        .unwrap();
     let all = read(zip.finish().unwrap().into_inner());
-    let summary: Vec<_> =
-        all.iter().map(|(e, d)| (&e.path[..], e.kind, e.mode.unwrap(), e.modified, &d[..])).collect();
+    let summary: Vec<_> = all
+        .iter()
+        .map(|(e, d)| (&e.path[..], e.kind, e.mode.unwrap(), e.modified, &d[..]))
+        .collect();
     let start = SystemTime::UNIX_EPOCH + Duration::from_secs(315_532_800);
     assert_eq!(
         summary,
         [
-            ("Moonforge/", EntryKind::Directory, 0o700, Some(time), &b""[..]),
-            ("Moonforge/link", EntryKind::Symlink, 0o777, Some(time), b"../run"),
+            (
+                "Moonforge/",
+                EntryKind::Directory,
+                0o700,
+                Some(time),
+                &b""[..]
+            ),
+            (
+                "Moonforge/link",
+                EntryKind::Symlink,
+                0o777,
+                Some(time),
+                b"../run"
+            ),
             ("run", EntryKind::File, 0o755, Some(time), b"one two"),
             ("žltá", EntryKind::File, 0o644, Some(start), b""),
         ]
@@ -80,7 +107,8 @@ fn large_files() {
         out.seek(SeekFrom::End(0)).unwrap();
         let mut zip = ZipWriter::new(out).unwrap();
         zip.add_file("a", &options, &data[..]).unwrap();
-        zip.add_file("b", &options.clone().profile(Profile::Stored), &data[..]).unwrap();
+        zip.add_file("b", &options.clone().profile(Profile::Stored), &data[..])
+            .unwrap();
         let zip = zip.finish().unwrap().into_inner();
         assert!(zip.starts_with(b"something elsePK"));
         for (e, d) in read(zip) {
@@ -94,16 +122,26 @@ fn large_files() {
 fn many_entries() {
     let mut zip = ZipWriter::new(Cursor::new(Vec::new())).unwrap();
     for i in 0..70_000 {
-        zip.start_file(&format!("{i}"), &FileOptions::default().profile(Profile::Stored)).unwrap();
+        zip.start_file(
+            &format!("{i}"),
+            &FileOptions::default().profile(Profile::Stored),
+        )
+        .unwrap();
     }
     let mut archive = Archive::from_reader(zip.finish().unwrap(), Limits::default()).unwrap();
     let entries = archive.entries().unwrap();
-    assert_eq!((entries.len(), &entries[69_999].path[..]), (70_000, "69999"));
+    assert_eq!(
+        (entries.len(), &entries[69_999].path[..]),
+        (70_000, "69999")
+    );
 }
 
 #[test]
 fn empty_archive() {
-    let zip = ZipWriter::new(Cursor::new(Vec::new())).unwrap().finish().unwrap();
+    let zip = ZipWriter::new(Cursor::new(Vec::new()))
+        .unwrap()
+        .finish()
+        .unwrap();
     assert_eq!(zip.get_ref().len(), 22);
     assert!(read(zip.into_inner()).is_empty());
 }
@@ -115,7 +153,10 @@ fn impossible_entries() {
     zip.add_file("a", &o, &b"1"[..]).unwrap();
     let long = "x".repeat(70_000);
     for path in ["", "/a", "../a", "b//c", "b/", "b\\c", "a", "x\0y", &long] {
-        assert!(matches!(zip.start_file(path, &o), Err(Error::InvalidInput(_))), "{path}");
+        assert!(
+            matches!(zip.start_file(path, &o), Err(Error::InvalidInput(_))),
+            "{path}"
+        );
     }
     assert!(zip.add_directory("a", &o).is_err());
     assert!(zip.write(b"no file").is_err());
@@ -125,7 +166,10 @@ fn impossible_entries() {
 
     for size in [1, 3] {
         let mut zip = ZipWriter::new(Cursor::new(Vec::new())).unwrap();
-        assert!(zip.add_file("a", &o.clone().size(size), &b"12"[..]).is_err());
+        assert!(
+            zip.add_file("a", &o.clone().size(size), &b"12"[..])
+                .is_err()
+        );
         assert!(zip.finish().is_err());
     }
 }

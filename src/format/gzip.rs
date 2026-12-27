@@ -54,7 +54,10 @@ fn header<R: Read>(input: &mut Input<R>) -> Result<Header> {
     if h[3] & 2 != 0 && input.array()? != (crc as u16).to_le_bytes() {
         return corrupt("wrong checksum of a gzip header");
     }
-    Ok(Header { name, time: u32::from_le_bytes([h[4], h[5], h[6], h[7]]) })
+    Ok(Header {
+        name,
+        time: u32::from_le_bytes([h[4], h[5], h[6], h[7]]),
+    })
 }
 
 /// Reads what all parts of a gzip file contain.
@@ -70,7 +73,15 @@ impl<R: Read> Gzip<R> {
         let mut inflate = Inflate::new(src, false);
         let header = header(inflate.input()?)?;
         let data = Decoded::new(inflate, Inflate::<R>::window()?);
-        Ok((Gzip { data, crc: 0, size: 0, done: false }, header))
+        Ok((
+            Gzip {
+                data,
+                crc: 0,
+                size: 0,
+                done: false,
+            },
+            header,
+        ))
     }
 
     fn end_of_part(&mut self) -> Result<()> {

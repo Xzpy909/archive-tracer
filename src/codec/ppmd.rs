@@ -29,7 +29,11 @@ struct See {
     count: u8,
 }
 
-const DUMMY_SEE: See = See { sum: 0, shift: PERIOD_BITS as u8, count: 64 };
+const DUMMY_SEE: See = See {
+    sum: 0,
+    shift: PERIOD_BITS as u8,
+    count: 64,
+};
 
 #[derive(Clone, Copy)]
 struct State {
@@ -86,7 +90,8 @@ const BASE: u32 = 4;
 /// Memory that is zero, and that the system only provides once it is used.
 #[allow(unsafe_code)]
 fn zeroed(len: usize) -> Result<Vec<u8>> {
-    let layout = std::alloc::Layout::array::<u8>(len).map_err(|_| Error::Io(io::ErrorKind::OutOfMemory.into()))?;
+    let layout = std::alloc::Layout::array::<u8>(len)
+        .map_err(|_| Error::Io(io::ErrorKind::OutOfMemory.into()))?;
     assert!(len > 0);
     // `vec![0; len]` would be the same, but ends the program if there is not enough memory, which
     // an archive must not be able to cause.
@@ -110,17 +115,22 @@ impl Model {
         let mut index_to_units = [0; LISTS];
         let mut units_to_index = [0; 128];
         let mut k = 0;
-        for i in 0..LISTS {
+        for (i, units) in index_to_units.iter_mut().enumerate() {
             let step = if i >= 12 { 4 } else { i / 4 + 1 };
             units_to_index[k..k + step].fill(i as u8);
             k += step;
-            index_to_units[i] = k as u8;
+            *units = k as u8;
         }
         let mut ns_to_bin = [6; 256];
         ns_to_bin[0] = 0;
         ns_to_bin[1] = 2;
         ns_to_bin[2..11].fill(4);
-        let mut ns_to_index = [0, 1, 2].iter().copied().cycle().take(256).collect::<Vec<u8>>();
+        let mut ns_to_index = [0, 1, 2]
+            .iter()
+            .copied()
+            .cycle()
+            .take(256)
+            .collect::<Vec<u8>>();
         let (mut m, mut k) = (3, 1);
         for n in &mut ns_to_index[3..] {
             *n = m;
@@ -195,11 +205,19 @@ impl Model {
         self.set32(c + 4, self.found);
         self.set32(c + 8, 0);
         for i in 0..256 {
-            self.set_state(self.found + i * STATE, State { symbol: i as u8, freq: 1, next: 0 });
+            self.set_state(
+                self.found + i * STATE,
+                State {
+                    symbol: i as u8,
+                    freq: 1,
+                    next: 0,
+                },
+            );
         }
 
-        const INIT_ESCAPE: [u16; 8] =
-            [0x3CDD, 0x1F3F, 0x59BF, 0x48F3, 0x64A1, 0x5ABC, 0x6632, 0x6051];
+        const INIT_ESCAPE: [u16; 8] = [
+            0x3CDD, 0x1F3F, 0x59BF, 0x48F3, 0x64A1, 0x5ABC, 0x6632, 0x6051,
+        ];
         for (i, row) in self.bin.iter_mut().enumerate() {
             for (k, p) in row.iter_mut().enumerate() {
                 *p = (1 << BIN_BITS) - INIT_ESCAPE[k % 8] / (i as u16 + 2);
@@ -207,7 +225,11 @@ impl Model {
         }
         for (i, row) in self.see.iter_mut().enumerate() {
             let shift = PERIOD_BITS - 4;
-            row.fill(See { sum: (5 * i as u16 + 10) << shift, shift: shift as u8, count: 4 });
+            row.fill(See {
+                sum: (5 * i as u16 + 10) << shift,
+                shift: shift as u8,
+                count: 4,
+            });
         }
     }
 
@@ -236,7 +258,11 @@ impl Model {
     #[inline(always)]
     fn state(&self, at: u32) -> State {
         let b = &self.mem[at as usize..at as usize + 6];
-        State { symbol: b[0], freq: b[1], next: u32::from_le_bytes([b[2], b[3], b[4], b[5]]) }
+        State {
+            symbol: b[0],
+            freq: b[1],
+            next: u32::from_le_bytes([b[2], b[3], b[4], b[5]]),
+        }
     }
 
     #[inline(always)]
@@ -280,7 +306,11 @@ impl Model {
     /// The first state of a context.
     #[inline(always)]
     fn states(&self, context: u32) -> u32 {
-        if self.count(context) == 1 { context + 2 } else { self.get32(context + 4) }
+        if self.count(context) == 1 {
+            context + 2
+        } else {
+            self.get32(context + 4)
+        }
     }
 
     #[inline(always)]
@@ -443,7 +473,8 @@ impl Model {
 
     fn copy_units(&mut self, from: u32, to: u32, units: u32) {
         let from = from as usize;
-        self.mem.copy_within(from..from + (units * UNIT) as usize, to as usize);
+        self.mem
+            .copy_within(from..from + (units * UNIT) as usize, to as usize);
     }
 
     fn shrink(&mut self, at: u32, old_units: u32, new_units: u32) -> u32 {
@@ -491,9 +522,17 @@ impl Model {
         } else {
             let cf = self.freq(self.find(c, symbol)) - 1;
             let s0 = self.sum(c) - self.count(c) - cf;
-            1 + if 2 * cf <= s0 { (5 * cf > s0) as u32 } else { (2 * cf + 3 * s0 - 1) / (2 * s0) }
+            1 + if 2 * cf <= s0 {
+                (5 * cf > s0) as u32
+            } else {
+                (2 * cf + 3 * s0 - 1) / (2 * s0)
+            }
         };
-        let state = State { symbol, freq: freq as u8, next: found.next + 1 };
+        let state = State {
+            symbol,
+            freq: freq as u8,
+            next: found.next + 1,
+        };
         for &s in path[..n].iter().rev() {
             let c1 = self.alloc_context()?;
             self.set16(c1, 1);
@@ -563,13 +602,16 @@ impl Model {
             next = min_context;
         }
         let ns = self.count(min_context);
-        let s0 = self.sum(min_context).wrapping_sub(ns).wrapping_sub(found.freq as u32 - 1);
+        let s0 = self
+            .sum(min_context)
+            .wrapping_sub(ns)
+            .wrapping_sub(found.freq as u32 - 1);
         let mut c = self.max_context;
         while c != min_context {
             let ns1 = self.count(c);
             let mut sum;
             if ns1 != 1 {
-                if ns1 % 2 == 0 {
+                if ns1.is_multiple_of(2) {
                     let old_units = ns1 / 2;
                     let i = self.index(old_units);
                     if i != self.index(old_units + 1) {
@@ -581,13 +623,16 @@ impl Model {
                     }
                 }
                 sum = self.sum(c);
-                sum += (2 * ns1 < ns) as u32
-                    + 2 * ((4 * ns1 <= ns) && (sum <= 8 * ns1)) as u32;
+                sum += (2 * ns1 < ns) as u32 + 2 * ((4 * ns1 <= ns) && (sum <= 8 * ns1)) as u32;
             } else {
                 let to = self.alloc(0)?;
                 let mut s = self.state(c + 2);
                 let f = s.freq as u32;
-                s.freq = if f < MAX_FREQ / 4 - 1 { f * 2 } else { MAX_FREQ - 4 } as u8;
+                s.freq = if f < MAX_FREQ / 4 - 1 {
+                    f * 2
+                } else {
+                    MAX_FREQ - 4
+                } as u8;
                 self.set_state(to, s);
                 self.set32(c + 4, to);
                 sum = s.freq as u32 + self.init_esc + (ns > 3) as u32;
@@ -603,7 +648,11 @@ impl Model {
             }
             self.set_sum(c, sum);
             let states = self.get32(c + 4);
-            let new = State { symbol: found.symbol, freq: cf as u8, next: successor };
+            let new = State {
+                symbol: found.symbol,
+                freq: cf as u8,
+                next: successor,
+            };
             self.set_state(states + ns1 * STATE, new);
             self.set16(c, ns1 + 1);
             c = self.suffix(c);
@@ -628,7 +677,13 @@ impl Model {
         let mut escape = self.sum(c) - found.freq as u32;
         let adder = (self.order_fall != 0) as u32;
         let freq = (found.freq as u32 + 4 + adder) >> 1;
-        self.set_state(first, State { freq: freq as u8, ..found });
+        self.set_state(
+            first,
+            State {
+                freq: freq as u8,
+                ..found
+            },
+        );
         let mut sum = freq;
         for _ in 1..count {
             s += STATE;
@@ -919,7 +974,11 @@ pub(crate) struct RangeRar {
 
 impl RangeRar {
     pub(crate) fn start<R: Read>(input: &mut Input<R>) -> Result<Self> {
-        Ok(RangeRar { low: 0, range: !0, code: u32::from_be_bytes(input.array()?) })
+        Ok(RangeRar {
+            low: 0,
+            range: !0,
+            code: u32::from_be_bytes(input.array()?),
+        })
     }
 }
 
@@ -979,7 +1038,14 @@ pub(crate) struct Ppmd7z<R> {
 impl<R: Read> Ppmd7z<R> {
     pub(crate) fn new(src: R, order: usize, memory: u32, size: u64) -> Result<Self> {
         let model = Model::new(order, memory)?;
-        Ok(Ppmd7z { input: Input::new(src), model, range: !0, code: 0, started: false, left: size })
+        Ok(Ppmd7z {
+            input: Input::new(src),
+            model,
+            range: !0,
+            code: 0,
+            started: false,
+            left: size,
+        })
     }
 }
 
@@ -993,7 +1059,11 @@ impl<R: Read> Decode for Ppmd7z<R> {
             self.code = u32::from_be_bytes(code);
             self.started = true;
         }
-        let mut rc = Range7z { input: &mut self.input, range: self.range, code: self.code };
+        let mut rc = Range7z {
+            input: &mut self.input,
+            range: self.range,
+            code: self.code,
+        };
         while self.left > 0 && !w.is_full() {
             let Some(b) = self.model.decode(&mut rc)? else {
                 return corrupt("PPMd data ends too early");

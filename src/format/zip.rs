@@ -76,15 +76,15 @@ fn find_directory(source: &Source) -> Result<Directory> {
     let mut directory_end = end;
 
     let mut split = disks != (0, 0) && disks != (0xFFFF, 0xFFFF);
-    if count == 0xFFFF || size == 0xFFFF_FFFF || offset == 0xFFFF_FFFF {
-        if let Some((at, h)) = find_end64(source, end)? {
-            let mut f = Fields(&h[16..]);
-            split = (f.u32()?, f.u32()?) != (0, 0);
-            f.bytes(16)?;
-            size = f.u64()?;
-            offset = f.u64()?;
-            directory_end = at;
-        }
+    if (count == 0xFFFF || size == 0xFFFF_FFFF || offset == 0xFFFF_FFFF)
+        && let Some((at, h)) = find_end64(source, end)?
+    {
+        let mut f = Fields(&h[16..]);
+        split = (f.u32()?, f.u32()?) != (0, 0);
+        f.bytes(16)?;
+        size = f.u64()?;
+        offset = f.u64()?;
+        directory_end = at;
     }
     if split {
         return unsupported("ZIP archives in several files");
@@ -94,9 +94,17 @@ fn find_directory(source: &Source) -> Result<Directory> {
     };
     let is_there = |at| size == 0 || source.array(at).is_ok_and(|b| b == CENTRAL.to_le_bytes());
     if start >= offset && is_there(start) {
-        Ok(Directory { start, size, base: start - offset })
+        Ok(Directory {
+            start,
+            size,
+            base: start - offset,
+        })
     } else if is_there(offset) {
-        Ok(Directory { start: offset, size, base: 0 })
+        Ok(Directory {
+            start: offset,
+            size,
+            base: 0,
+        })
     } else {
         corrupt("the list of entries is not where it should be")
     }
@@ -112,7 +120,10 @@ fn find_end64(source: &Source, end: u64) -> Result<Option<(u64, [u8; 56])>> {
         return Ok(None);
     }
     let offset = u64::from_le_bytes(locator[8..16].try_into().expect("8 bytes"));
-    for at in [Some(offset), locator_at.checked_sub(56)].into_iter().flatten() {
+    for at in [Some(offset), locator_at.checked_sub(56)]
+        .into_iter()
+        .flatten()
+    {
         if at.checked_add(56).is_some_and(|e| e <= source.len) {
             let h = source.array::<56>(at)?;
             if h[..4] == END64.to_le_bytes() {
@@ -161,7 +172,11 @@ fn entry(h: &[u8; 46], name: &[u8], extra: &[u8], base: u64) -> Result<ZipEntry>
     let attributes = f.u32()?;
     let mut start = f.u32()? as u64;
 
-    let mut path = if flags & 0x800 != 0 { super::text(name) } else { old_text(name) };
+    let mut path = if flags & 0x800 != 0 {
+        super::text(name)
+    } else {
+        old_text(name)
+    };
     let mut modified = dos_time(time);
     let mut extra = Fields(extra);
     // Some programs leave a few bytes at the end, which do not matter.
@@ -183,19 +198,20 @@ fn entry(h: &[u8; 46], name: &[u8], extra: &[u8], base: u64) -> Result<ZipEntry>
                 }
             }
             0x5455 => {
-                if x.u8().is_ok_and(|flags| flags & 1 == 1) {
-                    if let Ok(t) = x.u32() {
-                        modified = unix_time(t as i32 as i64, 0);
-                    }
+                if x.u8().is_ok_and(|flags| flags & 1 == 1)
+                    && let Ok(t) = x.u32()
+                {
+                    modified = unix_time(t as i32 as i64, 0);
                 }
             }
             0x000A if modified_from_ntfs(data).is_some() => modified = modified_from_ntfs(data),
             0x7075 => {
                 // The name in UTF-8, if it belongs to the other one.
-                if x.u8().is_ok_and(|v| v == 1) && x.u32().is_ok_and(|c| c == crc32(0, name)) {
-                    if let Ok(s) = std::str::from_utf8(x.0) {
-                        path = s.to_owned();
-                    }
+                if x.u8().is_ok_and(|v| v == 1)
+                    && x.u32().is_ok_and(|c| c == crc32(0, name))
+                    && let Ok(s) = std::str::from_utf8(x.0)
+                {
+                    path = s.to_owned();
                 }
             }
             _ => {}
@@ -211,7 +227,14 @@ fn entry(h: &[u8; 46], name: &[u8], extra: &[u8], base: u64) -> Result<ZipEntry>
         path = path.replace('\\', "/");
     }
     let is_dir = path.ends_with('/') || (system == 0 && attributes & 0x10 != 0);
-    let mut e = Entry::new(path, if is_dir { EntryKind::Directory } else { EntryKind::File });
+    let mut e = Entry::new(
+        path,
+        if is_dir {
+            EntryKind::Directory
+        } else {
+            EntryKind::File
+        },
+    );
     if matches!(system, 3 | 19) && attributes >> 16 != 0 {
         e.set_unix_mode(attributes >> 16);
         if is_dir {
@@ -222,8 +245,18 @@ fn entry(h: &[u8; 46], name: &[u8], extra: &[u8], base: u64) -> Result<ZipEntry>
     e.packed_size = Some(packed);
     e.modified = modified;
     e.encrypted = flags & 1 != 0;
-    let start = start.checked_add(base).ok_or(Error::Corrupt("impossible place of an entry"))?;
-    Ok(ZipEntry { entry: e, method, flags, crc, packed, size, start })
+    let start = start
+        .checked_add(base)
+        .ok_or(Error::Corrupt("impossible place of an entry"))?;
+    Ok(ZipEntry {
+        entry: e,
+        method,
+        flags,
+        crc,
+        packed,
+        size,
+        start,
+    })
 }
 
 fn modified_from_ntfs(data: &[u8]) -> Option<std::time::SystemTime> {
@@ -245,7 +278,15 @@ fn old_text(name: &[u8]) -> String {
         return s.to_owned();
     }
     let high: Vec<char> = HIGH.chars().collect();
-    name.iter().map(|&b| if b < 128 { b as char } else { high[b as usize - 128] }).collect()
+    name.iter()
+        .map(|&b| {
+            if b < 128 {
+                b as char
+            } else {
+                high[b as usize - 128]
+            }
+        })
+        .collect()
 }
 
 pub(crate) struct ZipCursor {
@@ -259,8 +300,20 @@ pub(crate) struct ZipCursor {
 }
 
 impl ZipCursor {
-    pub(crate) fn new(source: Source, entries: Arc<Vec<ZipEntry>>, budget: Budget, max_memory: u64) -> Self {
-        ZipCursor { source, entries, next: 0, data: None, budget, max_memory }
+    pub(crate) fn new(
+        source: Source,
+        entries: Arc<Vec<ZipEntry>>,
+        budget: Budget,
+        max_memory: u64,
+    ) -> Self {
+        ZipCursor {
+            source,
+            entries,
+            next: 0,
+            data: None,
+            budget,
+            max_memory,
+        }
     }
 
     fn open(&self, e: &ZipEntry) -> Result<DynRead> {
@@ -272,7 +325,9 @@ impl ZipCursor {
             return corrupt("a ZIP entry is not where it should be");
         }
         let len = |at: usize| u16::from_le_bytes([h[at], h[at + 1]]) as u64;
-        let mut data = self.source.exact_section(e.start + 30 + len(26) + len(28), e.packed)?;
+        let mut data = self
+            .source
+            .exact_section(e.start + 30 + len(26) + len(28), e.packed)?;
         Ok(match e.method {
             0 => Box::new(data),
             8 | 9 => {

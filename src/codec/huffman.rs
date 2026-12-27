@@ -71,7 +71,11 @@ impl Huffman {
     #[inline(always)]
     pub(crate) fn decode(&self, bits: u32) -> Result<(usize, u32)> {
         let (symbol, len) = self.fast[(bits >> (32 - FAST_BITS)) as usize];
-        if len > 0 { Ok((symbol as usize, len as u32)) } else { self.decode_long(bits) }
+        if len > 0 {
+            Ok((symbol as usize, len as u32))
+        } else {
+            self.decode_long(bits)
+        }
     }
 
     fn decode_long(&self, bits: u32) -> Result<(usize, u32)> {
@@ -95,7 +99,11 @@ pub(crate) struct MsbReader<R> {
 
 impl<R: std::io::Read> MsbReader<R> {
     pub(crate) fn new(input: super::input::Input<R>) -> Self {
-        MsbReader { input, bits: 0, count: 0 }
+        MsbReader {
+            input,
+            bits: 0,
+            count: 0,
+        }
     }
 
     /// Makes at least 56 bits available.
@@ -108,7 +116,11 @@ impl<R: std::io::Read> MsbReader<R> {
         i.pos += ((63 - self.count) >> 3) as usize;
         self.count |= 56;
         // The bytes in `bits` are not consumed yet, so `pos` may be behind the end, but not they.
-        if i.pos - (self.count >> 3) as usize > i.end { Err(crate::error::EARLY_END) } else { Ok(()) }
+        if i.pos - (self.count >> 3) as usize > i.end {
+            Err(crate::error::EARLY_END)
+        } else {
+            Ok(())
+        }
     }
 
     /// The next 32 bits.

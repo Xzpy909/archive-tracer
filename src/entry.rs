@@ -97,7 +97,10 @@ pub(crate) fn unix_time(seconds: i64, nanos: u32) -> Option<SystemTime> {
 
 /// A time as in Windows, in steps of 100 ns since 1601.
 pub(crate) fn windows_time(t: u64) -> Option<SystemTime> {
-    unix_time((t / 10_000_000) as i64 - 11_644_473_600, (t % 10_000_000) as u32 * 100)
+    unix_time(
+        (t / 10_000_000) as i64 - 11_644_473_600,
+        (t % 10_000_000) as u32 * 100,
+    )
 }
 
 /// Days between the start of 1970 and a date.
@@ -142,8 +145,9 @@ pub(crate) fn to_dos_time(t: SystemTime) -> u32 {
     }
     let day = day_number - days(year, month, 1) + 1;
     let s = seconds % 86_400;
-    ((year - 1980) << 25 | month << 21 | day << 16 | (s / 3600) << 11 | (s / 60 % 60) << 5 | s % 60 / 2)
-        as u32
+    let date = (year - 1980) << 9 | month << 5 | day;
+    let time = (s / 3600) << 11 | (s / 60 % 60) << 5 | (s % 60 / 2);
+    (date << 16 | time) as u32
 }
 
 #[cfg(test)]
@@ -154,7 +158,10 @@ mod tests {
     fn times() {
         assert_eq!(days(1970, 1, 1), 0);
         assert_eq!(days(2000, 3, 1), 11_017);
-        assert_eq!(windows_time(116_444_736_000_000_000), Some(SystemTime::UNIX_EPOCH));
+        assert_eq!(
+            windows_time(116_444_736_000_000_000),
+            Some(SystemTime::UNIX_EPOCH)
+        );
         // 2024-02-29 23:59:58
         let t = unix_time(1_709_251_198, 0).unwrap();
         assert_eq!(dos_time(to_dos_time(t)), Some(t));
@@ -163,6 +170,9 @@ mod tests {
             assert_eq!(dos_time(to_dos_time(t)), Some(t));
         }
         assert_eq!(dos_time(0), None);
-        assert_eq!(windows_time(u64::MAX).is_some(), windows_time(u64::MAX).is_some());
+        assert_eq!(
+            windows_time(u64::MAX).is_some(),
+            windows_time(u64::MAX).is_some()
+        );
     }
 }

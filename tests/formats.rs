@@ -33,7 +33,10 @@ const FULL: [(&str, Format); 22] = [
 ];
 
 fn files() -> BTreeMap<String, Vec<u8>> {
-    common::files().into_iter().map(|(p, d)| (p.to_owned(), d)).collect()
+    common::files()
+        .into_iter()
+        .map(|(p, d)| (p.to_owned(), d))
+        .collect()
 }
 
 #[test]
@@ -59,7 +62,10 @@ fn walk_over_everything() {
                 }
                 EntryKind::Symlink => {
                     let target = e.link_target.clone();
-                    link = Some((e.path.clone(), target.unwrap_or(String::from_utf8(data).unwrap())));
+                    link = Some((
+                        e.path.clone(),
+                        target.unwrap_or(String::from_utf8(data).unwrap()),
+                    ));
                 }
                 EntryKind::Directory => assert_eq!(e.mode, Some(0o755)),
                 k => panic!("{name}: {k:?}"),
@@ -67,7 +73,11 @@ fn walk_over_everything() {
             entries.push(e);
         }
         assert!(left.is_empty(), "{name}: {:?} missing", left.keys());
-        assert_eq!(link, Some(("Moonforge/link".into(), "calypso.txt".into())), "{name}");
+        assert_eq!(
+            link,
+            Some(("Moonforge/link".into(), "calypso.txt".into())),
+            "{name}"
+        );
         assert_eq!(archive.entries().unwrap(), entries, "{name}");
     }
 }
@@ -77,9 +87,18 @@ fn read_single_entries() {
     for (name, _) in FULL {
         let mut archive = Archive::open(common::data(name)).unwrap();
         let entries = archive.entries().unwrap().to_vec();
-        for (i, e) in entries.iter().enumerate().rev().filter(|(_, e)| e.is_file()) {
+        for (i, e) in entries
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, e)| e.is_file())
+        {
             let mut data = Vec::new();
-            archive.read_entry(i).unwrap().read_to_end(&mut data).unwrap();
+            archive
+                .read_entry(i)
+                .unwrap()
+                .read_to_end(&mut data)
+                .unwrap();
             assert!(files()[&e.path] == data, "{name}: {}", e.path);
         }
         assert!(archive.read_entry(entries.len()).is_err());
@@ -115,9 +134,16 @@ fn single_files() {
         let mut archive = Archive::open(common::data(name)).unwrap();
         assert_eq!(archive.format(), format);
         let entries = archive.entries().unwrap();
-        assert_eq!((entries.len(), &entries[0].path[..], entries[0].size), (1, inside, None));
+        assert_eq!(
+            (entries.len(), &entries[0].path[..], entries[0].size),
+            (1, inside, None)
+        );
         let mut data = Vec::new();
-        archive.read_entry(0).unwrap().read_to_end(&mut data).unwrap();
+        archive
+            .read_entry(0)
+            .unwrap()
+            .read_to_end(&mut data)
+            .unwrap();
         assert!(files()[&format!("Moonforge/{inside}")] == data);
     }
 }
@@ -129,9 +155,14 @@ fn joined_files() {
         let one = std::fs::read(common::data(name)).unwrap();
         let two = [&one[..], &one, &[0; 8]].concat();
         let read = |file: Vec<u8>| {
-            let archive = Archive::from_reader(std::io::Cursor::new(file), Limits::default()).unwrap();
+            let archive =
+                Archive::from_reader(std::io::Cursor::new(file), Limits::default()).unwrap();
             let mut data = Vec::new();
-            archive.read_entry(0).unwrap().read_to_end(&mut data).map(|_| data)
+            archive
+                .read_entry(0)
+                .unwrap()
+                .read_to_end(&mut data)
+                .map(|_| data)
         };
         let data = read(one.clone()).unwrap();
         assert!(read(two).unwrap() == data.repeat(2));
@@ -143,7 +174,11 @@ fn joined_files() {
 #[test]
 fn zip_behind_other_data() {
     for name in ["info-zip.zip", "lzma.zip"] {
-        let file = [&b"#!/bin/sh\nexit\n"[..], &std::fs::read(common::data(name)).unwrap()].concat();
+        let file = [
+            &b"#!/bin/sh\nexit\n"[..],
+            &std::fs::read(common::data(name)).unwrap(),
+        ]
+        .concat();
         let archive = Archive::from_reader(std::io::Cursor::new(file), Limits::default()).unwrap();
         assert_eq!(archive.format(), Format::Zip);
         let mut walk = archive.walk().unwrap();
@@ -159,7 +194,9 @@ fn extract_everything() {
     for (name, _) in FULL {
         let folder = base.join(name);
         let archive = Archive::open(common::data(name)).unwrap();
-        let report = archive.extract(&folder, &ExtractOptions::default()).unwrap();
+        let report = archive
+            .extract(&folder, &ExtractOptions::default())
+            .unwrap();
         assert_eq!((report.files, report.skipped.len()), (6, 0), "{name}");
         for (path, data) in files() {
             assert!(std::fs::read(folder.join(path)).unwrap() == data);
@@ -170,8 +207,14 @@ fn extract_everything() {
             std::path::Path::new("calypso.txt")
         );
         // Nothing is replaced, unless that is asked for.
-        assert!(archive.extract(&folder, &ExtractOptions::default()).is_err());
-        let _ = archive.extract(&folder, &ExtractOptions::default().overwrite(true)).unwrap();
+        assert!(
+            archive
+                .extract(&folder, &ExtractOptions::default())
+                .is_err()
+        );
+        let _ = archive
+            .extract(&folder, &ExtractOptions::default().overwrite(true))
+            .unwrap();
     }
     std::fs::remove_dir_all(base).unwrap();
 }

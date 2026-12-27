@@ -41,11 +41,16 @@ pub(crate) struct Checked {
 
 impl Checked {
     pub(crate) fn new(size: u64, expected: Option<Expected>) -> Self {
-        Checked { left: size, verifier: Verifier::new(expected) }
+        Checked {
+            left: size,
+            verifier: Verifier::new(expected),
+        }
     }
 
     pub(crate) fn read(&mut self, from: &mut dyn Read, out: &mut [u8]) -> io::Result<usize> {
-        let max = usize::try_from(self.left).unwrap_or(usize::MAX).min(out.len());
+        let max = usize::try_from(self.left)
+            .unwrap_or(usize::MAX)
+            .min(out.len());
         if max == 0 {
             // This is also right for empty files.
             if self.left == 0 && !self.verifier.is_right() {

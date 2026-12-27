@@ -19,16 +19,27 @@ pub(crate) enum Branch {
 pub(crate) enum Filter {
     /// Every byte is the difference to the one this far back.
     Delta { history: Vec<u8>, pos: usize },
-    Branch { kind: Branch, address: u32, x86_state: u32 },
+    Branch {
+        kind: Branch,
+        address: u32,
+        x86_state: u32,
+    },
 }
 
 impl Filter {
     pub(crate) fn delta(distance: usize) -> Self {
-        Filter::Delta { history: vec![0; distance], pos: 0 }
+        Filter::Delta {
+            history: vec![0; distance],
+            pos: 0,
+        }
     }
 
     pub(crate) fn branch(kind: Branch, address: u32) -> Self {
-        Filter::Branch { kind, address, x86_state: 0 }
+        Filter::Branch {
+            kind,
+            address,
+            x86_state: 0,
+        }
     }
 
     /// Changes data in place. Returns how much is final. The rest must come again, with more
@@ -46,7 +57,11 @@ impl Filter {
                 }
                 data.len()
             }
-            Filter::Branch { kind, address, x86_state } => {
+            Filter::Branch {
+                kind,
+                address,
+                x86_state,
+            } => {
                 let n = match kind {
                     Branch::X86 => x86(data, *address, x86_state),
                     Branch::Ppc => ppc(data, *address),
@@ -78,7 +93,15 @@ pub(crate) struct Filtered<R> {
 impl<R: Read> Filtered<R> {
     pub(crate) fn new(src: R, filter: Filter) -> Self {
         let buf = vec![0; SIZE].into_boxed_slice();
-        Filtered { src, filter, buf, pos: 0, ready: 0, end: 0, eof: false }
+        Filtered {
+            src,
+            filter,
+            buf,
+            pos: 0,
+            ready: 0,
+            end: 0,
+            eof: false,
+        }
     }
 
     pub(crate) fn into_inner(self) -> R {
@@ -178,8 +201,8 @@ fn x86(data: &mut [u8], address: u32, state: &mut u32) -> usize {
 /// Calls `f` for every full word of 4 bytes, with its address.
 fn words(data: &mut [u8], address: u32, mut f: impl FnMut(&mut [u8; 4], u32)) -> usize {
     let mut n = 0;
-    for w in data.chunks_exact_mut(4) {
-        f(w.try_into().expect("4 bytes"), address.wrapping_add(n));
+    for w in data.as_chunks_mut::<4>().0 {
+        f(w, address.wrapping_add(n));
         n += 4;
     }
     n as usize
@@ -259,10 +282,11 @@ fn arm_thumb(data: &mut [u8], address: u32) -> usize {
 fn ia64(data: &mut [u8], address: u32) -> usize {
     /// Which of the three instructions of a bundle can be jumps, by its kind.
     const SLOTS: [u8; 32] = [
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 6, 6, 0, 0, 7, 7, 4, 4, 0, 0, 4, 4, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 6, 6, 0, 0, 7, 7, 4, 4, 0, 0, 4, 4,
+        0, 0,
     ];
     let mut done = 0;
-    for bundle in data.chunks_exact_mut(16) {
+    for bundle in data.as_chunks_mut::<16>().0 {
         let slots = SLOTS[(bundle[0] & 31) as usize];
         for slot in (0..3).filter(|s| slots >> s & 1 == 1) {
             let bit = 5 + 41 * slot;

@@ -12,7 +12,10 @@ pub(crate) struct SingleCursor {
 
 impl SingleCursor {
     pub(crate) fn new(entry: Entry, data: DynRead) -> Self {
-        SingleCursor { entry: Some(entry), data }
+        SingleCursor {
+            entry: Some(entry),
+            data,
+        }
     }
 }
 

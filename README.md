@@ -1,41 +1,59 @@
 # archive-tracer
  
-A Rust library that reads and writes common archive formats, such as ZIP, tar and 7z.
+A Rust library that reads common archive formats, such as ZIP, tar, 7z and RAR, and writes ZIP.
  
 ## Status
  
-Just started. There is no code yet, and this page describes the plan.
+All formats below can be read, and ZIP can be written. The interface can still change.
+
+```rust
+use archive_tracer::{Archive, ExtractOptions, FileOptions, Profile, ZipWriter};
+
+let mut archive = Archive::open("album.7z")?;
+for entry in archive.entries()? {
+    println!("{}", entry.path);
+}
+let report = archive.extract("album", &ExtractOptions::default())?;
+// `report.skipped` has what was left out because it was not safe.
+
+let mut zip = ZipWriter::create("album.zip")?;
+let options = FileOptions::default().profile(Profile::Small);
+zip.add_file("notes.txt", &options, std::fs::File::open("notes.txt")?)?;
+zip.finish()?;
+```
+
+`cargo doc --open` shows the rest. The library needs Rust 1.88, and no other libraries.
  
 ## Formats
- 
-These are planned, roughly in this order:
  
 | Format | Read | Write |
 |---|---|---|
 | ZIP | yes | yes |
-| gzip (`.gz`) | yes | yes |
-| tar, also as `.tar.gz` and `.tar.xz` | yes | yes |
-| xz | yes | yes |
-| 7z | yes | yes |
-| RAR | yes | no |
+| gzip (`.gz`) | yes | no |
+| tar, also as `.tar.gz` and `.tar.xz` | yes | no |
+| xz | yes | no |
+| 7z | yes | no |
+| RAR, from version 3 on | yes | no |
+ 
+Encrypted archives and those that are split into several files cannot be read yet.
  
 They are in one library because they share a lot: ZIP and gzip both use DEFLATE, and xz and 7z both
 use LZMA2. RAR files can only be read, because the license of the official RAR source code does not
 allow using it to make a RAR compressor.
  
-## What it will do
+## What it does
  
 - List the contents of an archive, and unpack single files without unpacking everything, as far as
   the format allows it. In a `.tar.gz`, for example, everything before a file has to be unpacked too.
 - One interface for all formats, so that a program does not have to know which one it has.
-- Several compression profiles, from very fast to as small as possible. The files will follow the
-  official formats, so that other programs can open them.
+- Several compression profiles for ZIP, from very fast to as small as possible. The files follow the
+  official format, so that other programs can open them.
 - Archives larger than the memory of the computer.
 - Verify the checksums that archives contain.
  
 ## Safety
  
-Archives often come from strangers, so the library will treat every file as untrusted:
+Archives often come from strangers, so the library treats every file as untrusted:
  
 - Damaged archives give errors, and never a panic.
 - Files cannot be written outside the folder that you unpack to, whatever names or links the archive
@@ -44,10 +62,10 @@ Archives often come from strangers, so the library will treat every file as untr
  
 ## Speed and unsafe code
  
-Speed matters here, above all for the fast profiles and for unpacking. So the library may use
+Speed matters here, above all for the fast profiles and for unpacking. So the library uses
 `unsafe` code, for example for SIMD instructions, where measurements show that it makes a real
-difference. Each such place will have a comment that says why it is right, and the rest will be safe
-Rust.
+difference. Each such place has a comment that says why it is right, and the rest is safe Rust. The
+only other use is to get memory in a way that cannot end the program when there is not enough.
  
 ## Related projects
  

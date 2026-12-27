@@ -45,7 +45,11 @@ impl<R: Read> Input<R> {
     /// follow it.
     #[inline(always)]
     pub(crate) fn ensure(&mut self, n: usize) -> Result<()> {
-        if self.end < self.pos + n { self.fill(n) } else { Ok(()) }
+        if self.end < self.pos + n {
+            self.fill(n)
+        } else {
+            Ok(())
+        }
     }
 
     #[cold]
@@ -74,7 +78,11 @@ impl<R: Read> Input<R> {
     /// Fails if more was consumed than there was.
     #[inline(always)]
     pub(crate) fn check(&self) -> Result<()> {
-        if self.pos > self.end { Err(EARLY_END) } else { Ok(()) }
+        if self.pos > self.end {
+            Err(EARLY_END)
+        } else {
+            Ok(())
+        }
     }
 
     pub(crate) fn is_at_end(&mut self) -> Result<bool> {
@@ -129,7 +137,11 @@ pub(crate) struct BitReader<R> {
 
 impl<R: Read> BitReader<R> {
     pub(crate) fn new(src: R) -> Self {
-        BitReader { input: Input::new(src), bits: 0, count: 0 }
+        BitReader {
+            input: Input::new(src),
+            bits: 0,
+            count: 0,
+        }
     }
 
     /// Makes at least 56 bits available.
@@ -141,14 +153,22 @@ impl<R: Read> BitReader<R> {
         self.bits |= word << self.count;
         i.pos += ((63 - self.count) >> 3) as usize;
         self.count |= 56;
-        if i.pos > i.end { self.check_end() } else { Ok(()) }
+        if i.pos > i.end {
+            self.check_end()
+        } else {
+            Ok(())
+        }
     }
 
     /// The bytes in `bits` are not consumed yet, so `pos` may be behind the end, but not they.
     #[cold]
     fn check_end(&self) -> Result<()> {
         let unread = (self.count >> 3) as usize;
-        if self.input.pos - unread > self.input.end { Err(EARLY_END) } else { Ok(()) }
+        if self.input.pos - unread > self.input.end {
+            Err(EARLY_END)
+        } else {
+            Ok(())
+        }
     }
 
     fn give_back(&mut self) {

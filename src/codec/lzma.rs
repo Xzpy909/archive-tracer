@@ -19,7 +19,12 @@ struct LenProbs {
 
 impl LenProbs {
     fn new() -> Self {
-        LenProbs { choice: [HALF; 2], low: [[HALF; 8]; 16], mid: [[HALF; 8]; 16], high: [HALF; 256] }
+        LenProbs {
+            choice: [HALF; 2],
+            low: [[HALF; 8]; 16],
+            mid: [[HALF; 8]; 16],
+            high: [HALF; 256],
+        }
     }
 }
 
@@ -158,7 +163,11 @@ impl Properties {
             return corrupt("wrong LZMA properties");
         }
         let b = b as u32;
-        Ok(Properties { lc: b % 9, lp: b / 9 % 5, pb: b / 45 })
+        Ok(Properties {
+            lc: b % 9,
+            lp: b / 9 % 5,
+            pb: b / 45,
+        })
     }
 }
 
@@ -232,7 +241,12 @@ impl Lzma {
             input.ensure(MAX_SYMBOL)?;
             // Go on while there are enough bytes left for another symbol.
             let last = input.end.saturating_sub(MAX_SYMBOL).max(input.pos);
-            let mut rc = Range { range, code, buf: &input.buf, pos: input.pos };
+            let mut rc = Range {
+                range,
+                code,
+                buf: &input.buf,
+                pos: input.pos,
+            };
             loop {
                 let position = w.pos.wrapping_add(offset);
                 let pos_state = position & pb_mask;
@@ -343,7 +357,11 @@ impl Lzma {
             self.range <<= 8;
             self.code = self.code << 8 | input.byte()? as u32;
         }
-        if self.code == 0 { Ok(()) } else { corrupt("wrong end of LZMA data") }
+        if self.code == 0 {
+            Ok(())
+        } else {
+            corrupt("wrong end of LZMA data")
+        }
     }
 }
 
@@ -358,7 +376,12 @@ pub(crate) struct LzmaDecoder<R> {
 
 impl<R: Read> LzmaDecoder<R> {
     pub(crate) fn new(src: R, properties: Properties, size: Option<u64>) -> Self {
-        LzmaDecoder { input: Input::new(src), lzma: Lzma::new(properties), left: size, started: false }
+        LzmaDecoder {
+            input: Input::new(src),
+            lzma: Lzma::new(properties),
+            left: size,
+            started: false,
+        }
     }
 }
 
@@ -379,7 +402,9 @@ impl<R: Read> Decode for LzmaDecoder<R> {
             *left -= carried as u64;
         }
         if let Some(left) = self.left {
-            w.limit = w.limit.min(start.saturating_add(usize::try_from(left).unwrap_or(usize::MAX)));
+            w.limit = w
+                .limit
+                .min(start.saturating_add(usize::try_from(left).unwrap_or(usize::MAX)));
         }
         let ended = self.lzma.decode(&mut self.input, w)?;
         if let Some(left) = &mut self.left {
@@ -414,7 +439,11 @@ pub(crate) struct Lzma2Decoder<R> {
 
 impl<R: Read> Lzma2Decoder<R> {
     pub(crate) fn new(input: Input<R>) -> Self {
-        let properties = Properties { lc: 0, lp: 0, pb: 0 };
+        let properties = Properties {
+            lc: 0,
+            lp: 0,
+            pb: 0,
+        };
         Lzma2Decoder {
             input,
             lzma: Lzma::new(properties),
@@ -512,7 +541,11 @@ impl<R: Read> Decode for Lzma2Decoder<R> {
                     }
                     w.pos += n;
                     self.lzma.position = self.lzma.position.wrapping_add(n);
-                    self.chunk = if n < left { Chunk::Stored(left - n) } else { Chunk::Control };
+                    self.chunk = if n < left {
+                        Chunk::Stored(left - n)
+                    } else {
+                        Chunk::Control
+                    };
                 }
                 Chunk::Lzma { unpacked, end } => {
                     let start = w.pos;
@@ -523,7 +556,10 @@ impl<R: Read> Decode for Lzma2Decoder<R> {
                     if ended {
                         return corrupt("wrong end of LZMA data");
                     }
-                    self.chunk = Chunk::Lzma { unpacked: left, end };
+                    self.chunk = Chunk::Lzma {
+                        unpacked: left,
+                        end,
+                    };
                     if left == 0 {
                         self.lzma.finish(&mut self.input)?;
                         if self.input.consumed() != end || w.has_pending() {

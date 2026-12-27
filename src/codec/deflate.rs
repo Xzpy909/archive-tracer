@@ -85,7 +85,11 @@ fn length_code(len: usize) -> (usize, u32, u32) {
         return (257 + s, 0, 0);
     }
     let extra = s as u32 / 4 - 1;
-    (257 + s, extra, (len - MIN_MATCH) as u32 & ((1 << extra) - 1))
+    (
+        257 + s,
+        extra,
+        (len - MIN_MATCH) as u32 & ((1 << extra) - 1),
+    )
 }
 
 #[inline(always)]
@@ -95,7 +99,11 @@ fn distance_code(distance: usize) -> (usize, u32, u32) {
         return (d as usize, 0, 0);
     }
     let extra = d.ilog2() - 1;
-    ((2 * extra + (d >> extra)) as usize, extra, d & ((1 << extra) - 1))
+    (
+        (2 * extra + (d >> extra)) as usize,
+        extra,
+        d & ((1 << extra) - 1),
+    )
 }
 
 struct BitWriter {
@@ -111,7 +119,8 @@ impl BitWriter {
         self.bits |= (value as u64) << self.count;
         self.count += n;
         if self.count >= 32 {
-            self.out.extend_from_slice(&(self.bits as u32).to_le_bytes());
+            self.out
+                .extend_from_slice(&(self.bits as u32).to_le_bytes());
             self.bits >>= 32;
             self.count -= 32;
         }
@@ -119,7 +128,8 @@ impl BitWriter {
 
     fn align(&mut self) {
         let bytes = self.count.div_ceil(8) as usize;
-        self.out.extend_from_slice(&self.bits.to_le_bytes()[..bytes]);
+        self.out
+            .extend_from_slice(&self.bits.to_le_bytes()[..bytes]);
         self.bits = 0;
         self.count = 0;
     }
@@ -128,8 +138,12 @@ impl BitWriter {
 /// The best lengths of up to `max` bits for a Huffman code.
 fn code_lengths(counts: &[u32], max: usize, lengths: &mut [u8]) {
     lengths.fill(0);
-    let mut leaves: Vec<(u64, usize)> =
-        counts.iter().enumerate().filter(|(_, c)| **c > 0).map(|(s, c)| (*c as u64, s)).collect();
+    let mut leaves: Vec<(u64, usize)> = counts
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| **c > 0)
+        .map(|(s, c)| (*c as u64, s))
+        .collect();
     // Some programs do not accept codes with less than two symbols.
     let mut unused = (0..counts.len()).filter(|s| counts[*s] == 0);
     while leaves.len() < 2 {
@@ -144,7 +158,12 @@ fn code_lengths(counts: &[u32], max: usize, lengths: &mut [u8]) {
     for _ in 0..max {
         let mut merged = Vec::with_capacity(2 * n);
         let mut is_leaf = Vec::with_capacity(2 * n);
-        let mut pairs = weights.chunks_exact(2).map(|p| p[0] + p[1]).peekable();
+        let mut pairs = weights
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|p| p[0] + p[1])
+            .peekable();
         for &(w, _) in &leaves {
             while let Some(p) = pairs.next_if(|p| *p < w) {
                 merged.push(p);
@@ -199,7 +218,12 @@ struct Codes {
 
 impl Codes {
     fn new(litlen_lengths: [u8; 288], distance_lengths: [u8; 32]) -> Self {
-        let mut c = Codes { litlen_lengths, distance_lengths, litlen: [0; 288], distance: [0; 32] };
+        let mut c = Codes {
+            litlen_lengths,
+            distance_lengths,
+            litlen: [0; 288],
+            distance: [0; 32],
+        };
         codes(&c.litlen_lengths, &mut c.litlen);
         codes(&c.distance_lengths, &mut c.distance);
         c
@@ -221,7 +245,10 @@ struct Counts {
 
 impl Counts {
     fn new() -> Self {
-        Counts { litlen: [0; 288], distance: [0; 32] }
+        Counts {
+            litlen: [0; 288],
+            distance: [0; 32],
+        }
     }
 
     #[inline(always)]
@@ -248,10 +275,19 @@ impl Counts {
     fn size(&self, codes: &Codes) -> u64 {
         let mut bits = 0;
         for (s, (&n, &l)) in self.litlen.iter().zip(&codes.litlen_lengths).enumerate() {
-            let extra = if (265..285).contains(&s) { (s as u64 - 261) / 4 } else { 0 };
+            let extra = if (265..285).contains(&s) {
+                (s as u64 - 261) / 4
+            } else {
+                0
+            };
             bits += n as u64 * (l as u64 + extra);
         }
-        for (s, (&n, &l)) in self.distance.iter().zip(&codes.distance_lengths).enumerate() {
+        for (s, (&n, &l)) in self
+            .distance
+            .iter()
+            .zip(&codes.distance_lengths)
+            .enumerate()
+        {
             bits += n as u64 * (l as u64 + (s as u64 / 2).saturating_sub(1));
         }
         bits
@@ -270,13 +306,23 @@ struct Header {
 }
 
 impl Header {
-    const ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+    const ORDER: [usize; 19] = [
+        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+    ];
 
     fn new(c: &Codes) -> Self {
-        let used = |l: &[u8], min| l.iter().rposition(|l| *l > 0).map_or(min, |p| (p + 1).max(min));
+        let used = |l: &[u8], min| {
+            l.iter()
+                .rposition(|l| *l > 0)
+                .map_or(min, |p| (p + 1).max(min))
+        };
         let litlens = used(&c.litlen_lengths[..286], 257);
         let distances = used(&c.distance_lengths[..30], 1);
-        let all = [&c.litlen_lengths[..litlens], &c.distance_lengths[..distances]].concat();
+        let all = [
+            &c.litlen_lengths[..litlens],
+            &c.distance_lengths[..distances],
+        ]
+        .concat();
         let mut symbols = Vec::new();
         for run in all.chunk_by(|a, b| a == b) {
             let (l, mut n) = (run[0], run.len());
@@ -303,15 +349,28 @@ impl Header {
         }
         let mut counts = [0; 19];
         symbols.iter().for_each(|s| counts[s.0 as usize] += 1);
-        let mut h = Header { litlens, distances, symbols, lengths: [0; 19], codes: [0; 19], used: 0 };
+        let mut h = Header {
+            litlens,
+            distances,
+            symbols,
+            lengths: [0; 19],
+            codes: [0; 19],
+            used: 0,
+        };
         code_lengths(&counts, 7, &mut h.lengths);
         codes(&h.lengths, &mut h.codes);
-        h.used = Self::ORDER.iter().rposition(|s| h.lengths[*s] > 0).map_or(4, |p| (p + 1).max(4));
+        h.used = Self::ORDER
+            .iter()
+            .rposition(|s| h.lengths[*s] > 0)
+            .map_or(4, |p| (p + 1).max(4));
         h
     }
 
     fn size(&self) -> u64 {
-        let symbols = self.symbols.iter().map(|s| (self.lengths[s.0 as usize] + s.1) as u64);
+        let symbols = self
+            .symbols
+            .iter()
+            .map(|s| (self.lengths[s.0 as usize] + s.1) as u64);
         14 + 3 * self.used as u64 + symbols.sum::<u64>()
     }
 
@@ -323,7 +382,10 @@ impl Header {
             w.put(self.lengths[*s] as u32, 3);
         }
         for &(s, bits, value) in &self.symbols {
-            w.put(self.codes[s as usize] as u32, self.lengths[s as usize] as u32);
+            w.put(
+                self.codes[s as usize] as u32,
+                self.lengths[s as usize] as u32,
+            );
             w.put(value as u32, bits as u32);
         }
     }
@@ -366,9 +428,11 @@ impl Splitter {
         // Very small blocks are not worth a header of their own.
         if self.count > 0 && block >= Self::MIN_BLOCK && left >= Self::MIN_BLOCK {
             let (count, new_count) = (self.count as u64, self.new_count as u64);
-            let difference = self.all.iter().zip(&self.new).map(|(&a, &n)| {
-                (a as u64 * new_count).abs_diff(n as u64 * count)
-            });
+            let difference = self
+                .all
+                .iter()
+                .zip(&self.new)
+                .map(|(&a, &n)| (a as u64 * new_count).abs_diff(n as u64 * count));
             let difference = difference.sum::<u64>();
             let mut limit = new_count * 200 / 512 * count;
             let items = count + new_count;
@@ -466,7 +530,11 @@ pub(crate) struct Deflate {
 impl Deflate {
     pub(crate) fn new(profile: Profile) -> Self {
         // Less data at a time stays in the cache, but blocks also end where it does.
-        let step = if matches!(profile, Profile::Fastest | Profile::Fast) { 8 } else { 32 };
+        let step = if matches!(profile, Profile::Fastest | Profile::Fast) {
+            8
+        } else {
+            32
+        };
         let (hash3, links) = match profile {
             Profile::Stored | Profile::Fastest => (0, 0),
             Profile::Smallest => (1 << HASH3_BITS, 2 * WINDOW),
@@ -477,10 +545,18 @@ impl Deflate {
             data: Vec::new(),
             start: 0,
             capacity: (1 + step) * WINDOW,
-            tables: Tables { hash4: vec![0; 1 << HASH_BITS], hash3: vec![0; hash3], links: vec![0; links] },
+            tables: Tables {
+                hash4: vec![0; 1 << HASH_BITS],
+                hash3: vec![0; hash3],
+                links: vec![0; links],
+            },
             tokens: Vec::new(),
             counts: Counts::new(),
-            writer: BitWriter { out: Vec::new(), bits: 0, count: 0 },
+            writer: BitWriter {
+                out: Vec::new(),
+                bits: 0,
+                count: 0,
+            },
             matches: Vec::new(),
             ends: Vec::new(),
             costs: Vec::new(),
@@ -492,7 +568,11 @@ impl Deflate {
     pub(crate) fn reset(&mut self) {
         self.data.clear();
         self.start = 0;
-        for t in [&mut self.tables.hash4, &mut self.tables.hash3, &mut self.tables.links] {
+        for t in [
+            &mut self.tables.hash4,
+            &mut self.tables.hash3,
+            &mut self.tables.links,
+        ] {
             t.fill(0);
         }
         self.writer.align();
@@ -532,9 +612,30 @@ impl Deflate {
         match self.profile {
             Profile::Stored => self.write_stored(self.start, self.data.len(), last),
             Profile::Fastest => self.pack_fastest(last),
-            Profile::Fast => self.pack_lazy(Effort { depth: 6, nice: 32, lazy: 1 }, last),
-            Profile::Normal => self.pack_lazy(Effort { depth: 32, nice: 100, lazy: 1 }, last),
-            Profile::Small => self.pack_lazy(Effort { depth: 250, nice: MAX_MATCH, lazy: 2 }, last),
+            Profile::Fast => self.pack_lazy(
+                Effort {
+                    depth: 6,
+                    nice: 32,
+                    lazy: 1,
+                },
+                last,
+            ),
+            Profile::Normal => self.pack_lazy(
+                Effort {
+                    depth: 32,
+                    nice: 100,
+                    lazy: 1,
+                },
+                last,
+            ),
+            Profile::Small => self.pack_lazy(
+                Effort {
+                    depth: 250,
+                    nice: MAX_MATCH,
+                    lazy: 2,
+                },
+                last,
+            ),
             Profile::Smallest => self.pack_smallest(last),
         }
     }
@@ -598,7 +699,14 @@ impl Deflate {
 
     /// Adds a place, and finds the longest match for it that is longer than `min`.
     #[inline(always)]
-    fn find(&mut self, d: &[u8], pos: usize, min: usize, depth: u32, nice: usize) -> (usize, usize) {
+    fn find(
+        &mut self,
+        d: &[u8],
+        pos: usize,
+        min: usize,
+        depth: u32,
+        nice: usize,
+    ) -> (usize, usize) {
         let max = (d.len() - pos).min(MAX_MATCH);
         if max < 4 {
             return (0, 0);
@@ -819,7 +927,9 @@ impl Deflate {
         let mut seen = [0u32; 256];
         d.iter().for_each(|b| seen[*b as usize] += 1);
         for (cost, n) in litlen.iter_mut().zip(seen) {
-            let bits = (d.len().max(1) as f32 / n.max(1) as f32).log2().clamp(2.0, 12.0);
+            let bits = (d.len().max(1) as f32 / n.max(1) as f32)
+                .log2()
+                .clamp(2.0, 12.0);
             *cost = (bits * BIT) as u32;
         }
         litlen[256..].fill((7.0 * BIT) as u32);
@@ -836,7 +946,11 @@ impl Deflate {
                 let t = self.choices[pos];
                 self.tokens.push(t);
                 counts.add(t);
-                pos += if t & 0xFFFF == 0 { 1 } else { (t >> 16) as usize };
+                pos += if t & 0xFFFF == 0 {
+                    1
+                } else {
+                    (t >> 16) as usize
+                };
             }
             let codes = counts.codes();
             let size = counts.size(&codes) + Header::new(&codes).size();
@@ -853,7 +967,11 @@ impl Deflate {
             let update = |costs: &mut [u32], counts: &[u32]| {
                 let total = counts.iter().sum::<u32>().max(1) as f32;
                 for (c, &n) in costs.iter_mut().zip(counts) {
-                    let bits = if n > 0 { (total / n as f32).log2() } else { total.log2() + 1.0 };
+                    let bits = if n > 0 {
+                        (total / n as f32).log2()
+                    } else {
+                        total.log2() + 1.0
+                    };
                     *c = (bits.clamp(1.0, 15.0) * BIT) as u32;
                 }
             };
@@ -880,7 +998,11 @@ impl Deflate {
         for pos in (0..n).rev() {
             let mut best = litlen[d[pos] as usize] + self.costs[pos + 1];
             let mut choice = (d[pos] as u32) << 16;
-            let first = if pos == 0 { 0 } else { self.ends[pos - 1] as usize };
+            let first = if pos == 0 {
+                0
+            } else {
+                self.ends[pos - 1] as usize
+            };
             let mut from = MIN_MATCH;
             for &(len, dist) in &self.matches[first..self.ends[pos] as usize] {
                 let (s, extra, _) = distance_code(dist as usize);
@@ -919,7 +1041,11 @@ impl Deflate {
         if stored_size <= dynamic_size.min(fixed_size) {
             stored(w, d, last);
         } else {
-            let codes = if fixed_size <= dynamic_size { &fixed } else { &dynamic };
+            let codes = if fixed_size <= dynamic_size {
+                &fixed
+            } else {
+                &dynamic
+            };
             w.put(last as u32, 1);
             if fixed_size <= dynamic_size {
                 w.put(1, 2);
@@ -931,7 +1057,10 @@ impl Deflate {
                 let dist = (t & 0xFFFF) as usize;
                 let value = (t >> 16) as usize;
                 if dist == 0 {
-                    w.put(codes.litlen[value] as u32, codes.litlen_lengths[value] as u32);
+                    w.put(
+                        codes.litlen[value] as u32,
+                        codes.litlen_lengths[value] as u32,
+                    );
                 } else {
                     let (s, extra, bits) = length_code(value);
                     let len = codes.litlen_lengths[s] as u32;
@@ -963,7 +1092,8 @@ fn stored(w: &mut BitWriter, d: &[u8], last: bool) {
         w.put(0, 2);
         w.align();
         w.out.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
-        w.out.extend_from_slice(&(!(chunk.len() as u16)).to_le_bytes());
+        w.out
+            .extend_from_slice(&(!(chunk.len() as u16)).to_le_bytes());
         w.out.extend_from_slice(chunk);
         if is_end {
             return;
@@ -989,7 +1119,14 @@ mod tests {
 
     fn round_trip(data: &[u8], profile: Profile, step: usize) -> usize {
         // The end of the buffer is where most can go wrong, so also try one that ends often.
-        pack_and_unpack(data, Deflate { capacity: 3 * WINDOW, ..Deflate::new(profile) }, step);
+        pack_and_unpack(
+            data,
+            Deflate {
+                capacity: 3 * WINDOW,
+                ..Deflate::new(profile)
+            },
+            step,
+        );
         pack_and_unpack(data, Deflate::new(profile), step)
     }
 
@@ -1001,7 +1138,9 @@ mod tests {
         d.finish(&mut packed).unwrap();
         let window = Inflate::<&[u8]>::window().unwrap();
         let mut out = Vec::new();
-        Decoded::new(Inflate::new(&packed[..], false), window).read_to_end(&mut out).unwrap();
+        Decoded::new(Inflate::new(&packed[..], false), window)
+            .read_to_end(&mut out)
+            .unwrap();
         assert!(out == data, "{:?} with {} bytes", d.profile, data.len());
         packed.len()
     }
@@ -1010,7 +1149,9 @@ mod tests {
     fn sample(len: usize, seed: u64) -> Vec<u8> {
         let mut x = seed;
         let mut random = move |n: usize| {
-            x = x.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(0x1405_7B7E_F767_814F);
+            x = x
+                .wrapping_mul(0x5851_F42D_4C95_7F2D)
+                .wrapping_add(0x1405_7B7E_F767_814F);
             (x >> 33) as usize % n
         };
         let mut d: Vec<u8> = Vec::new();
@@ -1034,7 +1175,9 @@ mod tests {
     #[test]
     fn round_trips() {
         for p in ALL {
-            for len in [0, 1, 2, 3, 4, 5, 8, 257, 258, 259, 300, 32_768, 65_535, 65_536, 200_000] {
+            for len in [
+                0, 1, 2, 3, 4, 5, 8, 257, 258, 259, 300, 32_768, 65_535, 65_536, 200_000,
+            ] {
                 round_trip(&vec![7; len], p, 1 << 16);
                 round_trip(&sample(len, len as u64), p, 1000);
             }
@@ -1043,7 +1186,10 @@ mod tests {
             // Something like text, with phrases that are the same for a while.
             let words: Vec<Vec<u8>> = (0..300).map(|i| sample(2 + i % 9, i as u64)).collect();
             let order = sample(700_000, 5);
-            let long = order.iter().flat_map(|i| words[*i as usize].clone()).collect::<Vec<_>>();
+            let long = order
+                .iter()
+                .flat_map(|i| words[*i as usize].clone())
+                .collect::<Vec<_>>();
             round_trip(&long, p, 1 << 16);
             round_trip(&vec![0; 2_500_000], p, usize::MAX);
         }
@@ -1069,7 +1215,10 @@ mod tests {
             let mut lengths = [0; 40];
             code_lengths(&counts, max, &mut lengths);
             assert!(lengths.iter().all(|l| (1..=max as u8).contains(l)));
-            assert_eq!(lengths.iter().map(|l| 1 << (max as u8 - l)).sum::<u32>(), 1 << max);
+            assert_eq!(
+                lengths.iter().map(|l| 1 << (max as u8 - l)).sum::<u32>(),
+                1 << max
+            );
         }
     }
 }

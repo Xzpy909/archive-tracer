@@ -27,9 +27,16 @@ fn read_all(file: Vec<u8>) -> archive_tracer::Result<Vec<Vec<u8>>> {
 
 fn fixtures() -> Vec<(String, Vec<u8>)> {
     let folder = std::fs::read_dir(common::data("")).unwrap();
-    let files = folder.map(|f| f.unwrap().path()).filter(|p| p.extension().unwrap() != "md");
+    let files = folder
+        .map(|f| f.unwrap().path())
+        .filter(|p| p.extension().unwrap() != "md");
     let mut files: Vec<_> = files
-        .map(|p| (p.file_name().unwrap().to_str().unwrap().to_owned(), std::fs::read(p).unwrap()))
+        .map(|p| {
+            (
+                p.file_name().unwrap().to_str().unwrap().to_owned(),
+                std::fs::read(p).unwrap(),
+            )
+        })
         .collect();
     files.sort();
     files
@@ -39,7 +46,9 @@ fn fixtures() -> Vec<(String, Vec<u8>)> {
 fn repair_checksums(name: &str, file: &mut [u8]) {
     fn crc(data: &[u8]) -> u32 {
         !data.iter().fold(!0u32, |c, b| {
-            (0..8).fold(c ^ *b as u32, |c, _| (c >> 1) ^ (0xEDB8_8320 & (c & 1).wrapping_neg()))
+            (0..8).fold(c ^ *b as u32, |c, _| {
+                (c >> 1) ^ (0xEDB8_8320 & (c & 1).wrapping_neg())
+            })
         })
     }
     if name.ends_with(".7z") && file.len() > 32 {
@@ -57,7 +66,11 @@ fn repair_checksums(name: &str, file: &mut [u8]) {
         while pos + 11 <= file.len() {
             let number = |at: usize| u16::from_le_bytes([file[at], file[at + 1]]) as usize;
             let (flags, size) = (number(pos + 3), number(pos + 5));
-            let data = if flags & 0x8000 != 0 { number(pos + 7) + (number(pos + 9) << 16) } else { 0 };
+            let data = if flags & 0x8000 != 0 {
+                number(pos + 7) + (number(pos + 9) << 16)
+            } else {
+                0
+            };
             if size < 7 || pos + size > file.len() {
                 break;
             }
@@ -107,7 +120,10 @@ fn changed_bytes() {
                         let at = file.len() / 4 + r.below(file.len() / 2);
                         file[at] ^= 1 << r.below(8);
                         for data in read_all(file).unwrap_or_default() {
-                            assert!(expected.contains(&data), "{name}: wrong data after a change at {at}");
+                            assert!(
+                                expected.contains(&data),
+                                "{name}: wrong data after a change at {at}"
+                            );
                         }
                     }
                 }

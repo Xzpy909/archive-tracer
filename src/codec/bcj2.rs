@@ -88,16 +88,20 @@ impl<R: Read> Bcj2<R> {
             out[n] = b;
             n += 1;
             self.position = self.position.wrapping_add(1);
-            if b & 0xFE == 0xE8 || (self.previous == 0x0F && b & 0xF0 == 0x80) {
-                if self.is_converted(b)? {
-                    let from = if b == 0xE8 { &mut self.call } else { &mut self.jump };
-                    let target = u32::from_be_bytes(from.array()?);
-                    self.position = self.position.wrapping_add(4);
-                    self.target = target.wrapping_sub(self.position).to_le_bytes();
-                    self.target_left = 4;
-                    self.previous = self.target[3];
-                    continue;
-                }
+            if (b & 0xFE == 0xE8 || (self.previous == 0x0F && b & 0xF0 == 0x80))
+                && self.is_converted(b)?
+            {
+                let from = if b == 0xE8 {
+                    &mut self.call
+                } else {
+                    &mut self.jump
+                };
+                let target = u32::from_be_bytes(from.array()?);
+                self.position = self.position.wrapping_add(4);
+                self.target = target.wrapping_sub(self.position).to_le_bytes();
+                self.target_left = 4;
+                self.previous = self.target[3];
+                continue;
             }
             self.previous = b;
         }

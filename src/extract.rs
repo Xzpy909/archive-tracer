@@ -76,7 +76,11 @@ impl Archive {
     ///
     /// Nothing is written outside of the folder. Entries that would do that are left out, and
     /// listed in the report. After an error, the files that were complete before it stay.
-    pub fn extract(&self, folder: impl AsRef<Path>, options: &ExtractOptions) -> Result<ExtractReport> {
+    pub fn extract(
+        &self,
+        folder: impl AsRef<Path>,
+        options: &ExtractOptions,
+    ) -> Result<ExtractReport> {
         self.extract_if(folder, options, |_| true)
     }
 
@@ -142,9 +146,15 @@ fn parts(path: &str, windows: bool) -> Option<Vec<String>> {
 
 fn is_windows_name(name: &str) -> bool {
     const RESERVED: [&str; 6] = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"];
-    let stem = name.split('.').next().unwrap_or("").trim_end().to_uppercase();
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_uppercase();
     let is_numbered = ["COM", "LPT"].iter().any(|d| {
-        stem.strip_prefix(d).is_some_and(|n| n.chars().count() == 1 && n.contains(|c: char| c.is_numeric()))
+        stem.strip_prefix(d)
+            .is_some_and(|n| n.chars().count() == 1 && n.contains(|c: char| c.is_numeric()))
     });
     !name.contains(|c: char| c < ' ' || "<>:\"|?*\\".contains(c))
         && !name.ends_with(['.', ' '])
@@ -201,7 +211,10 @@ fn symlink(_: &str, _: &Path) -> io::Result<()> {
 }
 
 fn already_exists(path: &Path) -> Error {
-    Error::Io(io::Error::new(io::ErrorKind::AlreadyExists, format!("{} already exists", path.display())))
+    Error::Io(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!("{} already exists", path.display()),
+    ))
 }
 
 impl Extractor {
@@ -296,7 +309,10 @@ impl Extractor {
     fn file(&mut self, entry: &Entry, parts: Vec<String>, data: &mut impl Read) -> Result<()> {
         let path = self.make_room(&parts)?;
         // This fails if something is there, even if it is a link.
-        let mut file = OpenOptions::new().write(true).create_new(true).open(&path)?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
         let result = self.copy(data, &mut file).and_then(|n| {
             set_details(&file, entry)?;
             Ok(n)
@@ -423,7 +439,9 @@ mod tests {
         for p in ["..", "a/../../b", "a/..", "a\0b"] {
             assert_eq!(ok(p, false), None);
         }
-        for p in ["C:/x", "a\\..\\b", "x:stream", "nul", "Con.txt", "a. ", "COM1", "lpt².x"] {
+        for p in [
+            "C:/x", "a\\..\\b", "x:stream", "nul", "Con.txt", "a. ", "COM1", "lpt².x",
+        ] {
             assert!(ok(p, false).is_some());
             assert_eq!(ok(p, true), None, "{p}");
         }

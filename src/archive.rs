@@ -75,8 +75,14 @@ impl Archive {
         let path = path.as_ref();
         let mut archive = Self::from_reader(File::open(path)?, limits)?;
         // `Whiplash.txt.gz` contains `Whiplash.txt`.
-        let is_packed = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gz") || e.eq_ignore_ascii_case("xz"));
-        let name = if is_packed { path.file_stem() } else { path.file_name() };
+        let is_packed = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("gz") || e.eq_ignore_ascii_case("xz"));
+        let name = if is_packed {
+            path.file_stem()
+        } else {
+            path.file_name()
+        };
         if let Some(name) = name.filter(|n| !n.is_empty()) {
             archive.name = name.to_string_lossy().into_owned();
         }
@@ -97,14 +103,24 @@ impl Archive {
             index = Index::Rar(Arc::new(rar::read_index(&source)?));
             Format::Rar
         } else if start.starts_with(&[0x1F, 0x8B]) {
-            if contains_tar(Gzip::new(source.section(0, source.len))?.0)? { Format::TarGz } else { Format::Gzip }
+            if contains_tar(Gzip::new(source.section(0, source.len))?.0)? {
+                Format::TarGz
+            } else {
+                Format::Gzip
+            }
         } else if start.starts_with(&xz::MAGIC) {
-            if contains_tar(Xz::new(source.section(0, source.len), limits.max_memory))? { Format::TarXz } else { Format::Xz }
+            if contains_tar(Xz::new(source.section(0, source.len), limits.max_memory))? {
+                Format::TarXz
+            } else {
+                Format::Xz
+            }
         } else if start.first_chunk().is_some_and(tar::is_header)
             || (start.len() == 1024 && start.iter().all(|b| *b == 0))
         {
             Format::Tar
-        } else if [zip::LOCAL, zip::END, zip::END64].iter().any(|m| start.starts_with(&m.to_le_bytes()))
+        } else if [zip::LOCAL, zip::END, zip::END64]
+            .iter()
+            .any(|m| start.starts_with(&m.to_le_bytes()))
             || zip::has_end(&source)
         {
             index = Index::Zip(Arc::new(zip::read_index(&source)?));
@@ -118,7 +134,14 @@ impl Archive {
             Index::Rar(i) => Some(i.entries().cloned().collect()),
             Index::None => None,
         };
-        Ok(Archive { source, format, index, limits, name: "data".into(), entries })
+        Ok(Archive {
+            source,
+            format,
+            index,
+            limits,
+            name: "data".into(),
+            entries,
+        })
     }
 
     /// The kind of this archive.
@@ -163,11 +186,16 @@ impl Archive {
                     Format::Gzip | Format::TarGz => {
                         let (data, header) = Gzip::new(all)?;
                         // Only the last part of the name, as it is not meant to have a path.
-                        let name = header.name.as_deref().and_then(|n| n.rsplit(['/', '\\']).next());
+                        let name = header
+                            .name
+                            .as_deref()
+                            .and_then(|n| n.rsplit(['/', '\\']).next());
                         if let Some(name) = name.filter(|n| !matches!(*n, "" | "." | "..")) {
                             entry.path = name.into();
                         }
-                        entry.modified = Some(header.time).filter(|t| *t > 0).and_then(|t| unix_time(t as i64, 0));
+                        entry.modified = Some(header.time)
+                            .filter(|t| *t > 0)
+                            .and_then(|t| unix_time(t as i64, 0));
                         Box::new(budget.limit(data))
                     }
                     Format::Xz | Format::TarXz => Box::new(budget.limit(Xz::new(all, max_memory))),
@@ -180,7 +208,10 @@ impl Archive {
                 }
             }
         };
-        Ok(Walk { cursor, entry: None })
+        Ok(Walk {
+            cursor,
+            entry: None,
+        })
     }
 
     /// Reads the data of the entry with this number, counted from 0.
@@ -189,7 +220,9 @@ impl Archive {
         walk.entry = walk.cursor.go_to(index)?;
         match walk.entry {
             Some(_) => Ok(walk),
-            None => Err(Error::InvalidInput(format!("the archive has no entry {index}"))),
+            None => Err(Error::InvalidInput(format!(
+                "the archive has no entry {index}"
+            ))),
         }
     }
 }
@@ -226,7 +259,10 @@ pub struct Walk {
 
 impl Walk {
     fn new(cursor: impl Cursor + 'static) -> Self {
-        Walk { cursor: Box::new(cursor), entry: None }
+        Walk {
+            cursor: Box::new(cursor),
+            entry: None,
+        }
     }
 
     /// Goes to the next entry, whether or not the data of the current one was read. Returns None

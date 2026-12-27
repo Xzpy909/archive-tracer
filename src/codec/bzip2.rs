@@ -106,7 +106,11 @@ impl<R: Read> Bzip2<R> {
         for g in 0..16 {
             if groups >> (15 - g) & 1 == 1 {
                 let used = b.take(16)?;
-                recent.extend((0..16).filter(|i| used >> (15 - i) & 1 == 1).map(|i| (g * 16 + i) as u8));
+                recent.extend(
+                    (0..16)
+                        .filter(|i| used >> (15 - i) & 1 == 1)
+                        .map(|i| (g * 16 + i) as u8),
+                );
             }
         }
         if recent.is_empty() {
@@ -249,7 +253,11 @@ impl<R: Read> Read for Bzip2<R> {
                 self.run = 0;
                 continue;
             }
-            self.run = if self.last == Some(x) { self.run + 1 } else { 1 };
+            self.run = if self.last == Some(x) {
+                self.run + 1
+            } else {
+                1
+            };
             if self.run == 1 {
                 self.last = Some(x);
             }

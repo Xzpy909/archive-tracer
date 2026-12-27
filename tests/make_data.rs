@@ -11,6 +11,9 @@ fn write_files() {
         let path = folder.join(path);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, data).unwrap();
-        std::fs::File::open(&path).unwrap().set_modified(time).unwrap();
+        std::fs::File::open(&path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
     }
 }

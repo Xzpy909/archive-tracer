@@ -5,7 +5,9 @@
 use std::path::PathBuf;
 
 pub fn data(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(name)
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/data")
+        .join(name)
 }
 
 /// Random numbers that are the same every time.
@@ -13,7 +15,10 @@ pub struct Random(pub u64);
 
 impl Random {
     pub fn below(&mut self, n: usize) -> usize {
-        self.0 = self.0.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(0x1405_7B7E_F767_814F);
+        self.0 = self
+            .0
+            .wrapping_mul(0x5851_F42D_4C95_7F2D)
+            .wrapping_add(0x1405_7B7E_F767_814F);
         (self.0 >> 33) as usize % n
     }
 }
@@ -22,7 +27,8 @@ impl Random {
 pub fn files() -> Vec<(&'static str, Vec<u8>)> {
     let mut r = Random(1);
     const WORDS: [&str; 12] = [
-        "Calypso", "forge", "the", "a", "moon", "drum", "of", "Whiplash", "and", "over", "river", "tape",
+        "Calypso", "forge", "the", "a", "moon", "drum", "of", "Whiplash", "and", "over", "river",
+        "tape",
     ];
     let mut text = String::new();
     while text.len() < 20_000 {

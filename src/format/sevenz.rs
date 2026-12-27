@@ -40,7 +40,9 @@ struct Folder {
 impl Folder {
     /// The coder whose output is that of the folder.
     fn main(&self) -> usize {
-        (0..self.coders.len()).find(|c| self.bonds.iter().all(|b| b.1 != *c)).unwrap_or(0)
+        (0..self.coders.len())
+            .find(|c| self.bonds.iter().all(|b| b.1 != *c))
+            .unwrap_or(0)
     }
 
     fn size(&self) -> u64 {
@@ -56,7 +58,13 @@ impl Folder {
     }
 
     /// `depth` is how many coders can follow. More than there are would mean a circle.
-    fn open_coder(&self, index: usize, source: &Source, max_memory: u64, depth: usize) -> Result<DynRead> {
+    fn open_coder(
+        &self,
+        index: usize,
+        source: &Source,
+        max_memory: u64,
+        depth: usize,
+    ) -> Result<DynRead> {
         if depth == 0 {
             return corrupt("7z coders in a circle");
         }
@@ -123,11 +131,17 @@ impl Folder {
                     return Err(wrong());
                 }
                 let window = Window::new(1 << 16, max_memory)?;
-                Box::new(Decoded::new(Ppmd7z::new(src, order as usize, memory, size)?, window))
+                Box::new(Decoded::new(
+                    Ppmd7z::new(src, order as usize, memory, size)?,
+                    window,
+                ))
             }
             0x04_01_08 | 0x04_01_09 => {
                 let window = Inflate::<DynRead>::window()?;
-                Box::new(Decoded::new(Inflate::new(src, coder.method == 0x04_01_09), window))
+                Box::new(Decoded::new(
+                    Inflate::new(src, coder.method == 0x04_01_09),
+                    window,
+                ))
             }
             0x04_02_02 => Box::new(Bzip2::new(src)),
             3 => {
@@ -187,7 +201,11 @@ impl SevenZFields for Fields<'_> {
         b[..more].copy_from_slice(self.bytes(more)?);
         let low = u64::from_le_bytes(b);
         let high = first as u64 & (0x7F >> more);
-        Ok(if more < 7 { low | high << (8 * more) } else { low })
+        Ok(if more < 7 {
+            low | high << (8 * more)
+        } else {
+            low
+        })
     }
 
     /// A number of things, which each need some space in what follows.
@@ -201,16 +219,24 @@ impl SevenZFields for Fields<'_> {
 
     fn bits(&mut self, n: usize) -> Result<Vec<bool>> {
         let bytes = self.bytes(n.div_ceil(8))?;
-        Ok((0..n).map(|i| bytes[i / 8] >> (7 - i % 8) & 1 == 1).collect())
+        Ok((0..n)
+            .map(|i| bytes[i / 8] >> (7 - i % 8) & 1 == 1)
+            .collect())
     }
 
     fn optional_bits(&mut self, n: usize) -> Result<Vec<bool>> {
-        if self.u8()? != 0 { Ok(vec![true; n]) } else { self.bits(n) }
+        if self.u8()? != 0 {
+            Ok(vec![true; n])
+        } else {
+            self.bits(n)
+        }
     }
 
     fn digests(&mut self, n: usize) -> Result<Vec<Option<u32>>> {
         let has = self.optional_bits(n)?;
-        has.into_iter().map(|h| if h { self.u32().map(Some) } else { Ok(None) }).collect()
+        has.into_iter()
+            .map(|h| if h { self.u32().map(Some) } else { Ok(None) })
+            .collect()
     }
 }
 
@@ -232,7 +258,10 @@ fn read_folder(f: &mut Fields) -> Result<Folder> {
         if flags & 0xC0 != 0 || flags & 15 > 8 {
             return unsupported("unknown kind of 7z coder");
         }
-        let method = f.bytes((flags & 15) as usize)?.iter().fold(0, |m, &b| m << 8 | b as u64);
+        let method = f
+            .bytes((flags & 15) as usize)?
+            .iter()
+            .fold(0, |m, &b| m << 8 | b as u64);
         let mut inputs = 1;
         if flags & 0x10 != 0 {
             inputs = f.number()?;
@@ -245,13 +274,20 @@ fn read_folder(f: &mut Fields) -> Result<Folder> {
             let n = f.count(1)?;
             properties = f.bytes(n)?.to_vec();
         }
-        coders.push(Coder { method, properties, inputs: inputs as usize });
+        coders.push(Coder {
+            method,
+            properties,
+            inputs: inputs as usize,
+        });
     }
     let inputs = coders.iter().map(|c| c.inputs).sum::<usize>();
     let mut bonds = Vec::new();
     for _ in 1..coders.len() {
         let (input, output) = (f.number()? as usize, f.number()? as usize);
-        if input >= inputs || output >= coders.len() || bonds.iter().any(|b: &(_, _)| b.1 == output || b.0 == input) {
+        if input >= inputs
+            || output >= coders.len()
+            || bonds.iter().any(|b: &(_, _)| b.1 == output || b.0 == input)
+        {
             return wrong_header();
         }
         bonds.push((input, output));
@@ -268,7 +304,13 @@ fn read_folder(f: &mut Fields) -> Result<Folder> {
             packed.push((f.number()? as usize, 0, 0));
         }
     }
-    Ok(Folder { coders, bonds, packed, sizes: Vec::new(), crc: None })
+    Ok(Folder {
+        coders,
+        bonds,
+        packed,
+        sizes: Vec::new(),
+        crc: None,
+    })
 }
 
 fn read_streams(f: &mut Fields) -> Result<Streams> {
@@ -276,7 +318,9 @@ fn read_streams(f: &mut Fields) -> Result<Streams> {
     let mut pack_start = START;
     let mut pack_sizes = Vec::new();
     if id == 6 {
-        pack_start = pack_start.checked_add(f.number()?).ok_or(crate::error::EARLY_END)?;
+        pack_start = pack_start
+            .checked_add(f.number()?)
+            .ok_or(crate::error::EARLY_END)?;
         let n = f.count(1)?;
         loop {
             match f.number()? {
@@ -305,7 +349,9 @@ fn read_streams(f: &mut Fields) -> Result<Streams> {
                     return wrong_header();
                 };
                 (p.1, p.2) = (pack_start, size);
-                pack_start = pack_start.checked_add(size).ok_or(crate::error::EARLY_END)?;
+                pack_start = pack_start
+                    .checked_add(size)
+                    .ok_or(crate::error::EARLY_END)?;
             }
             folders.push(folder);
         }
@@ -322,7 +368,10 @@ fn read_streams(f: &mut Fields) -> Result<Streams> {
                 0 => break,
                 10 => {
                     let crcs = f.digests(n)?;
-                    folders.iter_mut().zip(crcs).for_each(|(folder, crc)| folder.crc = crc);
+                    folders
+                        .iter_mut()
+                        .zip(crcs)
+                        .for_each(|(folder, crc)| folder.crc = crc);
                 }
                 _ => return wrong_header(),
             }
@@ -358,7 +407,9 @@ fn read_streams(f: &mut Fields) -> Result<Streams> {
             } else {
                 return wrong_header();
             };
-            left = left.checked_sub(size).ok_or(Error::Corrupt("wrong 7z header"))?;
+            left = left
+                .checked_sub(size)
+                .ok_or(Error::Corrupt("wrong 7z header"))?;
             sizes.push((size, None));
         }
         if let [(_, crc)] = &mut sizes[..] {
@@ -382,7 +433,10 @@ fn read_streams(f: &mut Fields) -> Result<Streams> {
                 }
             }
             let crcs = f.digests(missing.len())?;
-            missing.into_iter().zip(crcs).for_each(|(to, crc)| *to = crc);
+            missing
+                .into_iter()
+                .zip(crcs)
+                .for_each(|(to, crc)| *to = crc);
             id = f.number()?;
         }
         id = f.number()?;
@@ -421,18 +475,29 @@ fn read_files(f: &mut Fields) -> Result<Vec<File>> {
         match id {
             14 => {
                 let bits = p.bits(n)?;
-                files.iter_mut().zip(bits).for_each(|(f, b)| f.has_no_data = b);
+                files
+                    .iter_mut()
+                    .zip(bits)
+                    .for_each(|(f, b)| f.has_no_data = b);
             }
             15 | 16 => {
                 let mut empty: Vec<_> = files.iter_mut().filter(|f| f.has_no_data).collect();
                 let bits = p.bits(empty.len())?;
                 for (f, b) in empty.iter_mut().zip(bits) {
-                    *(if id == 15 { &mut f.is_empty_file } else { &mut f.is_deletion }) = b;
+                    *(if id == 15 {
+                        &mut f.is_empty_file
+                    } else {
+                        &mut f.is_deletion
+                    }) = b;
                 }
             }
             17 => {
                 not_external(&mut p)?;
-                let mut units = p.0.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+                let mut units =
+                    p.0.as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|b| u16::from_le_bytes([b[0], b[1]]));
                 for f in &mut files {
                     let mut name = Vec::new();
                     loop {
@@ -475,7 +540,10 @@ pub(crate) fn read_index(source: &Source, max_memory: u64) -> Result<SevenZIndex
     }
     let (offset, size, crc) = (f.u64()?, f.u64()?, f.u32()?);
     if size == 0 {
-        return Ok(SevenZIndex { folders: Vec::new(), entries: Vec::new() });
+        return Ok(SevenZIndex {
+            folders: Vec::new(),
+            entries: Vec::new(),
+        });
     }
     let start = offset.checked_add(START).ok_or(crate::error::EARLY_END)?;
     let mut header = read_vec(source.exact_section(start, size)?, size)?;
@@ -538,19 +606,35 @@ fn read_header(f: &mut Fields) -> Result<SevenZIndex> {
         let mut end = 0;
         files.iter().map(move |&(size, crc)| {
             end += size;
-            Place { folder, start: end - size, size, crc }
+            Place {
+                folder,
+                start: end - size,
+                size,
+                crc,
+            }
         })
     });
     let mut places = places.peekable();
     let mut entries = Vec::new();
     for file in files {
         let name = file.name.unwrap_or_default();
-        let place = if file.has_no_data { None } else { places.next() };
+        let place = if file.has_no_data {
+            None
+        } else {
+            places.next()
+        };
         if place.is_none() && !file.has_no_data {
             return wrong_header();
         }
         let is_dir = file.has_no_data && !file.is_empty_file;
-        let mut e = Entry::new(name, if is_dir { EntryKind::Directory } else { EntryKind::File });
+        let mut e = Entry::new(
+            name,
+            if is_dir {
+                EntryKind::Directory
+            } else {
+                EntryKind::File
+            },
+        );
         if let Some(a) = file.attributes {
             if a & 0x8000 != 0 {
                 e.set_unix_mode(a >> 16);
@@ -568,7 +652,13 @@ fn read_header(f: &mut Fields) -> Result<SevenZIndex> {
             let folder = &folders[p.folder];
             e.encrypted = folder.is_encrypted();
             if p.size == folder.size() {
-                e.packed_size = Some(folder.packed.iter().map(|p| p.2).fold(0, u64::saturating_add));
+                e.packed_size = Some(
+                    folder
+                        .packed
+                        .iter()
+                        .map(|p| p.2)
+                        .fold(0, u64::saturating_add),
+                );
             }
         }
         entries.push(SevenZEntry { entry: e, place });
@@ -603,8 +693,21 @@ pub(crate) struct SevenZCursor {
 }
 
 impl SevenZCursor {
-    pub(crate) fn new(source: Source, index: Arc<SevenZIndex>, budget: Budget, max_memory: u64) -> Self {
-        SevenZCursor { source, index, next: 0, folder: None, file: None, budget, max_memory }
+    pub(crate) fn new(
+        source: Source,
+        index: Arc<SevenZIndex>,
+        budget: Budget,
+        max_memory: u64,
+    ) -> Self {
+        SevenZCursor {
+            source,
+            index,
+            next: 0,
+            folder: None,
+            file: None,
+            budget,
+            max_memory,
+        }
     }
 
     fn read_file(&mut self, out: &mut [u8]) -> Result<usize> {
@@ -623,15 +726,25 @@ impl SevenZCursor {
             Some(f) if f.index == place.folder => f,
             f => {
                 let folder = &index.folders[place.folder];
-                let data = Box::new(self.budget.limit(folder.open(&self.source, self.max_memory)?));
-                f.insert(OpenFolder { index: place.folder, data, pos: 0 })
+                let data = Box::new(
+                    self.budget
+                        .limit(folder.open(&self.source, self.max_memory)?),
+                );
+                f.insert(OpenFolder {
+                    index: place.folder,
+                    data,
+                    pos: 0,
+                })
             }
         };
         let file = match &mut self.file {
             Some(f) => f,
             f => {
                 // After an error, `pos` would be wrong.
-                let behind = place.start.checked_sub(folder.pos).ok_or(crate::error::EARLY_END)?;
+                let behind = place
+                    .start
+                    .checked_sub(folder.pos)
+                    .ok_or(crate::error::EARLY_END)?;
                 folder.pos = u64::MAX;
                 skip(&mut folder.data, behind)?;
                 folder.pos = place.start;

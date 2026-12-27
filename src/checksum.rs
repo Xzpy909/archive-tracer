@@ -57,8 +57,77 @@ static CRC64: [[u64; 256]; 8] = crc64_tables();
 
 /// CRC-32 as in ZIP, gzip, 7z and RAR. Start with 0 and pass the previous result to continue.
 pub(crate) fn crc32(crc: u32, data: &[u8]) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    if data.len() >= 128
+        && is_x86_feature_detected!("pclmulqdq")
+        && is_x86_feature_detected!("sse4.1")
+    {
+        let (blocks, rest) = data.split_at(data.len() / 16 * 16);
+        // SAFETY: The processor has the features, as was just checked.
+        #[allow(unsafe_code)]
+        let c = unsafe { crc32_clmul(!crc, blocks) };
+        return crc32_table(!c, rest);
+    }
+    crc32_table(crc, data)
+}
+
+/// Works on 64 bytes at a time, with multiplications without carry. The method is described in
+/// "Fast CRC Computation for Generic Polynomials Using PCLMULQDQ Instruction" by Intel.
+///
+/// In measurements, this made it 1.2 times as fast to unpack a ZIP archive with text, and almost 3
+/// times if the archive was not packed.
+///
+/// `crc` and the result are inverted. `data` must be at least 64 bytes long, and a multiple of 16.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "pclmulqdq,sse4.1")]
+#[allow(unsafe_code)]
+fn crc32_clmul(crc: u32, data: &[u8]) -> u32 {
+    use std::arch::x86_64::*;
+    let load = |b: &[u8; 16]| {
+        // SAFETY: The reference is to 16 bytes, and this load does not need them to be aligned.
+        unsafe { _mm_loadu_si128(b.as_ptr().cast()) }
+    };
+    // Multiplies both halves by a power of x, which moves them over the data that follows.
+    let fold = |x, by, next| {
+        let low = _mm_clmulepi64_si128(x, by, 0x00);
+        let high = _mm_clmulepi64_si128(x, by, 0x11);
+        _mm_xor_si128(_mm_xor_si128(low, high), next)
+    };
+    let by64 = _mm_set_epi64x(0x1_C6E4_1596, 0x1_5444_2BD4);
+    let by16 = _mm_set_epi64x(0x0_CCAA_009E, 0x1_7519_97D0);
+    let by8 = _mm_set_epi64x(0, 0x1_63CD_6124);
+    let polynomial = _mm_set_epi64x(0x1_F701_1641, 0x1_DB71_0641);
+    let low_halves = _mm_setr_epi32(!0, 0, !0, 0);
+
+    let (blocks, _) = data.as_chunks::<16>();
+    let (first, blocks) = blocks
+        .split_first_chunk::<4>()
+        .expect("there are at least 64 bytes");
+    let mut x = first.each_ref().map(load);
+    x[0] = _mm_xor_si128(x[0], _mm_cvtsi32_si128(crc as i32));
+    let (blocks, rest) = blocks.as_chunks::<4>();
+    for b in blocks {
+        x[0] = fold(x[0], by64, load(&b[0]));
+        x[1] = fold(x[1], by64, load(&b[1]));
+        x[2] = fold(x[2], by64, load(&b[2]));
+        x[3] = fold(x[3], by64, load(&b[3]));
+    }
+    let mut v = x[0];
+    for next in x[1..].iter().copied().chain(rest.iter().map(load)) {
+        v = fold(v, by16, next);
+    }
+    // From 128 bits to 64, and then to 32.
+    v = _mm_xor_si128(_mm_srli_si128(v, 8), _mm_clmulepi64_si128(v, by16, 0x10));
+    let low = _mm_clmulepi64_si128(_mm_and_si128(v, low_halves), by8, 0x00);
+    v = _mm_xor_si128(_mm_srli_si128(v, 4), low);
+    let q = _mm_clmulepi64_si128(_mm_and_si128(v, low_halves), polynomial, 0x10);
+    let q = _mm_clmulepi64_si128(_mm_and_si128(q, low_halves), polynomial, 0x00);
+    _mm_extract_epi32(_mm_xor_si128(v, q), 1) as u32
+}
+
+fn crc32_table(crc: u32, data: &[u8]) -> u32 {
     let mut c = !crc;
-    let (blocks, rest) = data.as_chunks_compat::<16>();
+    let (blocks, rest) = data.as_chunks::<16>();
     for b in blocks {
         let first = c ^ u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
         let mut next = 0;
@@ -79,7 +148,7 @@ pub(crate) fn crc32(crc: u32, data: &[u8]) -> u32 {
 /// CRC-64 as in xz.
 pub(crate) fn crc64(crc: u64, data: &[u8]) -> u64 {
     let mut c = !crc;
-    let (blocks, rest) = data.as_chunks_compat::<8>();
+    let (blocks, rest) = data.as_chunks::<8>();
     for b in blocks {
         let x = (c ^ u64::from_le_bytes(*b)).to_le_bytes();
         let mut next = 0;
@@ -94,20 +163,6 @@ pub(crate) fn crc64(crc: u64, data: &[u8]) -> u64 {
     !c
 }
 
-/// Splits a slice into arrays and the rest. `slice::as_chunks` needs a newer Rust than this
-/// library asks for.
-trait Chunks {
-    fn as_chunks_compat<const N: usize>(&self) -> (impl Iterator<Item = &[u8; N]>, &[u8]);
-}
-
-impl Chunks for [u8] {
-    fn as_chunks_compat<const N: usize>(&self) -> (impl Iterator<Item = &[u8; N]>, &[u8]) {
-        let it = self.chunks_exact(N);
-        let rest = it.remainder();
-        (it.map(|c| c.try_into().expect("chunks have this size")), rest)
-    }
-}
-
 /// Collects a stream into blocks, for the hashes that work on 64 bytes at a time.
 #[derive(Clone)]
 struct Blocks {
@@ -118,7 +173,11 @@ struct Blocks {
 
 impl Blocks {
     fn new() -> Self {
-        Blocks { buf: [0; 64], len: 0, total: 0 }
+        Blocks {
+            buf: [0; 64],
+            len: 0,
+            total: 0,
+        }
     }
 
     /// Passes on full blocks. With `keep_last`, a full block stays here until more data comes,
@@ -167,7 +226,10 @@ pub(crate) struct Sha256 {
 
 impl Sha256 {
     pub(crate) fn new() -> Self {
-        Sha256 { h: IV, blocks: Blocks::new() }
+        Sha256 {
+            h: IV,
+            blocks: Blocks::new(),
+        }
     }
 
     pub(crate) fn update(&mut self, data: &[u8]) {
@@ -183,7 +245,7 @@ impl Sha256 {
         }
         self.update(&bits.to_be_bytes());
         let mut out = [0; 32];
-        for (o, h) in out.chunks_exact_mut(4).zip(self.h) {
+        for (o, h) in out.as_chunks_mut::<4>().0.iter_mut().zip(self.h) {
             o.copy_from_slice(&h.to_be_bytes());
         }
         out
@@ -191,15 +253,18 @@ impl Sha256 {
 
     fn compress(h: &mut [u32; 8], block: &[u8; 64]) {
         let mut w = [0u32; 64];
-        for (w, b) in w.iter_mut().zip(block.chunks_exact(4)) {
-            *w = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+        for (w, b) in w.iter_mut().zip(block.as_chunks::<4>().0) {
+            *w = u32::from_be_bytes(*b);
         }
         for i in 16..64 {
             let a = w[i - 15];
             let b = w[i - 2];
             let s0 = a.rotate_right(7) ^ a.rotate_right(18) ^ (a >> 3);
             let s1 = b.rotate_right(17) ^ b.rotate_right(19) ^ (b >> 10);
-            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
         }
         let mut v = *h;
         for i in 0..64 {
@@ -250,12 +315,17 @@ impl Blake2s {
         h[0] ^= 0x0208_0020;
         h[2] ^= offset;
         h[3] ^= depth << 16 | 32 << 24;
-        Blake2s { h, blocks: Blocks::new(), last_node }
+        Blake2s {
+            h,
+            blocks: Blocks::new(),
+            last_node,
+        }
     }
 
     fn update(&mut self, data: &[u8]) {
         let h = &mut self.h;
-        self.blocks.push(data, true, |b, total| Self::compress(h, b, total, 0, 0));
+        self.blocks
+            .push(data, true, |b, total| Self::compress(h, b, total, 0, 0));
     }
 
     fn finish(mut self) -> [u8; 32] {
@@ -264,7 +334,7 @@ impl Blake2s {
         let f1 = if self.last_node { !0 } else { 0 };
         Self::compress(&mut self.h, &self.blocks.buf, self.blocks.total, !0, f1);
         let mut out = [0; 32];
-        for (o, h) in out.chunks_exact_mut(4).zip(self.h) {
+        for (o, h) in out.as_chunks_mut::<4>().0.iter_mut().zip(self.h) {
             o.copy_from_slice(&h.to_le_bytes());
         }
         out
@@ -272,8 +342,8 @@ impl Blake2s {
 
     fn compress(h: &mut [u32; 8], block: &[u8; 64], total: u64, f0: u32, f1: u32) {
         let mut m = [0u32; 16];
-        for (m, b) in m.iter_mut().zip(block.chunks_exact(4)) {
-            *m = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        for (m, b) in m.iter_mut().zip(block.as_chunks::<4>().0) {
+            *m = u32::from_le_bytes(*b);
         }
         let mut v = [0u32; 16];
         v[..8].copy_from_slice(h);
@@ -399,6 +469,14 @@ mod tests {
         assert_eq!(crc32(0, b"123456789"), 0xCBF4_3926);
         assert_eq!(crc64(0, b"123456789"), 0x995D_C9BB_DF19_39FA);
         assert_eq!(crc32(crc32(0, &long[..77]), &long[77..]), crc32(0, &long));
+        // The fast way gives the same as the tables.
+        for start in 0..20 {
+            for len in (0..300u32).chain(900..980) {
+                let d = &long[start..start + len as usize];
+                let crc = len.wrapping_mul(0x0123_4567);
+                assert_eq!(crc32(crc, d), crc32_table(crc, d));
+            }
+        }
         assert_eq!(crc64(crc64(0, &long[..77]), &long[77..]), crc64(0, &long));
         let sha = |parts: &[&[u8]]| {
             let mut s = Sha256::new();

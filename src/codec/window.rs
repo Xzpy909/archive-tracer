@@ -34,11 +34,22 @@ pub(crate) struct Window {
 impl Window {
     /// `size` is the largest distance that will be used.
     pub(crate) fn new(size: u64, max_memory: u64) -> Result<Self> {
-        let size = usize::try_from(size).ok().filter(|&s| s as u64 <= max_memory);
+        let size = usize::try_from(size)
+            .ok()
+            .filter(|&s| s as u64 <= max_memory);
         let size = size.ok_or(Error::LimitExceeded("the archive needs too much memory"))?;
         // A few steps more than the smallest dictionaries, so that small ones are not slower.
         let size = size.max(1 << 16);
-        Ok(Window { buf: Vec::new(), pos: 0, limit: 0, size, wrapped: false, pending: (0, 0), carried: 0, restart: false })
+        Ok(Window {
+            buf: Vec::new(),
+            pos: 0,
+            limit: 0,
+            size,
+            wrapped: false,
+            pending: (0, 0),
+            carried: 0,
+            restart: false,
+        })
     }
 
     /// Forgets all data when `advance` is called next, so that no match can refer to it.
@@ -71,7 +82,9 @@ impl Window {
             } else {
                 let len = (2 * self.pos).max(FIRST_SIZE).min(full_size);
                 let out_of_memory = |_| Error::Io(io::ErrorKind::OutOfMemory.into());
-                self.buf.try_reserve_exact(len - self.pos).map_err(out_of_memory)?;
+                self.buf
+                    .try_reserve_exact(len - self.pos)
+                    .map_err(out_of_memory)?;
                 self.buf.resize(len, 0);
             }
         }
@@ -127,7 +140,8 @@ impl Window {
             // the start of `buf` as `distance <= pos`, and writes 16 bytes to `pos + i`. As
             // `i < len`, both end before `end + 16`, which is inside `buf`. The two do not
             // overlap, as `distance >= 16`.
-            // This is about twice as fast as `copy_within` for the short copies that are typical.
+            // Matches are mostly short, so this is where a lot of the time goes. With `copy_within`
+            // it took 1.4 to 1.6 times as long to unpack a ZIP archive.
             unsafe {
                 let to = self.buf.as_mut_ptr().add(pos);
                 let from = to.sub(distance).cast_const();
@@ -186,7 +200,12 @@ pub(crate) struct Decoded<D> {
 
 impl<D: Decode> Decoded<D> {
     pub(crate) fn new(decoder: D, window: Window) -> Self {
-        Decoded { decoder, window, read: 0, done: false }
+        Decoded {
+            decoder,
+            window,
+            read: 0,
+            done: false,
+        }
     }
 
     pub(crate) fn decoder(&mut self) -> &mut D {

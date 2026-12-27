@@ -45,10 +45,16 @@ pub(crate) fn is_header(block: &[u8; BLOCK]) -> bool {
     // Some old programs added up signed bytes.
     let sum = |f: fn(u8) -> i64| -> i64 {
         let blank = 8 * b' ' as i64;
-        block[..148].iter().chain(&block[156..]).map(|b| f(*b)).sum::<i64>() + blank
+        block[..148]
+            .iter()
+            .chain(&block[156..])
+            .map(|b| f(*b))
+            .sum::<i64>()
+            + blank
     };
     let expected = octal(&block[148..156]).map(|s| s as i64);
-    block[0] != 0 && (expected == Some(sum(|b| b as i64)) || expected == Some(sum(|b| b as i8 as i64)))
+    block[0] != 0
+        && (expected == Some(sum(|b| b as i64)) || expected == Some(sum(|b| b as i8 as i64)))
 }
 
 fn octal(field: &[u8]) -> Option<u64> {
@@ -63,11 +69,15 @@ fn octal(field: &[u8]) -> Option<u64> {
 fn number(field: &[u8]) -> Result<i64> {
     let wrong = Error::Corrupt("wrong number in a tar header");
     if field[0] & 0x80 == 0 {
-        return octal(field).and_then(|v| i64::try_from(v).ok()).ok_or(wrong);
+        return octal(field)
+            .and_then(|v| i64::try_from(v).ok())
+            .ok_or(wrong);
     }
     // The bit below that is the sign.
     let first = (((field[0] << 1) as i8) >> 1) as i64;
-    let v = field[1..].iter().try_fold(first, |v, &b| v.checked_mul(256)?.checked_add(b as i64));
+    let v = field[1..]
+        .iter()
+        .try_fold(first, |v, &b| v.checked_mul(256)?.checked_add(b as i64));
     v.ok_or(wrong)
 }
 
@@ -76,7 +86,9 @@ fn size(field: &[u8]) -> Result<u64> {
 }
 
 fn decimal(field: &[u8]) -> Result<u64> {
-    let v = std::str::from_utf8(field).ok().and_then(|s| s.trim().parse().ok());
+    let v = std::str::from_utf8(field)
+        .ok()
+        .and_then(|s| s.trim().parse().ok());
     v.ok_or(Error::Corrupt("wrong number in a pax header"))
 }
 
@@ -134,9 +146,18 @@ impl Pax {
                     self.map = Some(m);
                 }
                 b"GNU.sparse.map" => {
-                    let numbers =
-                        value.split(|b| *b == b',').map(decimal).collect::<Result<Vec<_>>>()?;
-                    self.map = Some(numbers.chunks_exact(2).map(|p| (p[0], p[1])).collect());
+                    let numbers = value
+                        .split(|b| *b == b',')
+                        .map(decimal)
+                        .collect::<Result<Vec<_>>>()?;
+                    self.map = Some(
+                        numbers
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|p| (p[0], p[1]))
+                            .collect(),
+                    );
                 }
                 _ => {}
             }
@@ -235,7 +256,7 @@ impl TarCursor {
     fn gnu_map(&mut self, h: &[u8; BLOCK]) -> Result<Map> {
         let mut map = Map::new();
         let mut add = |fields: &[u8]| -> Result<()> {
-            for f in fields.chunks_exact(24).take_while(|f| f[12] != 0) {
+            for f in fields.as_chunks::<24>().0.iter().take_while(|f| f[12] != 0) {
                 map.push((size(&f[..12])?, size(&f[12..])?));
             }
             Ok(())
@@ -282,7 +303,12 @@ impl TarCursor {
                 }
             }
         }
-        Ok(numbers.chunks_exact(2).map(|p| (p[0], p[1])).collect())
+        Ok(numbers
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|p| (p[0], p[1]))
+            .collect())
     }
 
     fn entry(&mut self) -> Result<Option<Entry>> {
@@ -308,7 +334,11 @@ impl TarCursor {
                 b'K' => long_link = Some(text(until_zero(&self.long_header(packed)?))),
                 // The name of the archive.
                 b'V' => {}
-                kind => return self.finish_entry(&h, kind, packed, pax, long_name, long_link).map(Some),
+                kind => {
+                    return self
+                        .finish_entry(&h, kind, packed, pax, long_name, long_link)
+                        .map(Some);
+                }
             }
         }
     }
@@ -331,7 +361,11 @@ impl TarCursor {
                 text(name)
             }
         };
-        let path = pax.sparse_name.or(pax.path).or(long_name).unwrap_or_else(short_name);
+        let path = pax
+            .sparse_name
+            .or(pax.path)
+            .or(long_name)
+            .unwrap_or_else(short_name);
         let kind = match kind {
             b'1' => EntryKind::HardLink,
             b'2' => EntryKind::Symlink,
@@ -343,7 +377,9 @@ impl TarCursor {
         };
         let mut e = Entry::new(path, kind);
         e.mode = number(&h[100..108]).ok().map(|m| m as u32 & 0o7777);
-        e.modified = pax.modified.or_else(|| unix_time(number(&h[136..148]).ok()?, 0));
+        e.modified = pax
+            .modified
+            .or_else(|| unix_time(number(&h[136..148]).ok()?, 0));
         if matches!(kind, EntryKind::HardLink | EntryKind::Symlink) {
             let link = pax.link.or(long_link);
             e.link_target = Some(link.unwrap_or_else(|| text(until_zero(&h[157..257]))));
@@ -383,11 +419,17 @@ impl TarCursor {
             end = start + len;
             total += len;
         }
-        if total == self.left { Ok(()) } else { corrupt("wrong map of a file with holes") }
+        if total == self.left {
+            Ok(())
+        } else {
+            corrupt("wrong map of a file with holes")
+        }
     }
 
     fn read_data(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        let n = out.len().min(usize::try_from(self.left).unwrap_or(usize::MAX));
+        let n = out
+            .len()
+            .min(usize::try_from(self.left).unwrap_or(usize::MAX));
         if n == 0 {
             return Ok(0);
         }
@@ -425,7 +467,11 @@ impl Cursor for TarCursor {
             }
         }
         let is_hole = *pos < part.0;
-        let max = if is_hole { part.0 - *pos } else { part.0 + part.1 - *pos };
+        let max = if is_hole {
+            part.0 - *pos
+        } else {
+            part.0 + part.1 - *pos
+        };
         let n = out.len().min(usize::try_from(max).unwrap_or(usize::MAX));
         if n == 0 {
             return Ok(0);

@@ -28,7 +28,12 @@ pub struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { max_size: None, max_ratio: Some(2000), free_size: 1 << 30, max_memory: 1 << 32 }
+        Limits {
+            max_size: None,
+            max_ratio: Some(2000),
+            free_size: 1 << 30,
+            max_memory: 1 << 32,
+        }
     }
 }
 
@@ -42,7 +47,9 @@ impl Budget {
             Some(r) => packed.saturating_mul(r).max(limits.free_size),
             None => u64::MAX,
         };
-        Budget(Arc::new(AtomicU64::new(by_ratio.min(limits.max_size.unwrap_or(u64::MAX)))))
+        Budget(Arc::new(AtomicU64::new(
+            by_ratio.min(limits.max_size.unwrap_or(u64::MAX)),
+        )))
     }
 
     pub(crate) fn spend(&self, n: u64) -> Result<()> {
@@ -57,7 +64,11 @@ impl Budget {
     }
 
     pub(crate) fn limit<R: Read>(&self, inner: R) -> Limited<R> {
-        Limited { inner, budget: self.clone(), failed: false }
+        Limited {
+            inner,
+            budget: self.clone(),
+            failed: false,
+        }
     }
 }
 
@@ -92,13 +103,20 @@ pub(crate) struct Source {
 impl Source {
     pub(crate) fn new(mut file: Box<dyn ReadSeek>) -> Result<Self> {
         let len = file.seek(SeekFrom::End(0))?;
-        Ok(Source { file: Arc::new(Mutex::new(file)), len })
+        Ok(Source {
+            file: Arc::new(Mutex::new(file)),
+            len,
+        })
     }
 
     /// Reads from `start` on, but no more than `len` bytes.
     pub(crate) fn section(&self, start: u64, len: u64) -> Section {
         let end = start.saturating_add(len).min(self.len);
-        Section { source: self.clone(), pos: start.min(end), end }
+        Section {
+            source: self.clone(),
+            pos: start.min(end),
+            end,
+        }
     }
 
     /// Like `section`, but fails if the file does not have it all.
@@ -161,5 +179,9 @@ pub(crate) fn skip(from: &mut dyn Read, mut n: u64) -> io::Result<()> {
 pub(crate) fn read_vec(from: impl Read, n: u64) -> Result<Vec<u8>> {
     let mut v = Vec::new();
     from.take(n).read_to_end(&mut v)?;
-    if v.len() as u64 == n { Ok(v) } else { Err(crate::error::EARLY_END) }
+    if v.len() as u64 == n {
+        Ok(v)
+    } else {
+        Err(crate::error::EARLY_END)
+    }
 }

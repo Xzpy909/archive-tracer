@@ -45,7 +45,12 @@ impl RarIndex {
 
 pub(crate) fn read_index(source: &Source) -> Result<RarIndex> {
     let magic = source.array::<8>(0)?;
-    if magic == MAGIC5 { read_index5(source) } else { read_index4(source) }.map(RarIndex)
+    if magic == MAGIC5 {
+        read_index5(source)
+    } else {
+        read_index4(source)
+    }
+    .map(RarIndex)
 }
 
 fn read_index4(source: &Source) -> Result<Vec<RarEntry>> {
@@ -66,7 +71,11 @@ fn read_index4(source: &Source) -> Result<Vec<RarEntry>> {
         }
         let mut f = Fields(&header[7..]);
         let data_start = pos + size;
-        let mut data_size = if flags & 0x8000 != 0 { f.clone().u32()? as u64 } else { 0 };
+        let mut data_size = if flags & 0x8000 != 0 {
+            f.clone().u32()? as u64
+        } else {
+            0
+        };
         match kind {
             0x73 if flags & 0x80 != 0 => return Err(Error::Encrypted),
             // A file, or something else with the same header, such as a comment.
@@ -100,11 +109,19 @@ fn entry4(f: &mut Fields, flags: u16, start: u64) -> Result<RarEntry> {
         size |= (f.u32()? as u64) << 32;
     }
     let name = f.bytes(name_len)?;
-    let name = if flags & 0x200 != 0 { unicode_name(name) } else { text(name) };
+    let name = if flags & 0x200 != 0 {
+        unicode_name(name)
+    } else {
+        text(name)
+    };
     let is_dir = flags & 0xE0 == 0xE0;
     let mut e = Entry::new(
         name.replace('\\', "/"),
-        if is_dir { EntryKind::Directory } else { EntryKind::File },
+        if is_dir {
+            EntryKind::Directory
+        } else {
+            EntryKind::File
+        },
     );
     if system == 3 {
         e.set_unix_mode(attributes);
@@ -116,7 +133,9 @@ fn entry4(f: &mut Fields, flags: u16, start: u64) -> Result<RarEntry> {
     }
     e.modified = dos_time(time);
     if flags & 0x1000 != 0 {
-        e.modified = more_exact_time(f).and_then(|t| e.modified?.checked_add(t)).or(e.modified);
+        e.modified = more_exact_time(f)
+            .and_then(|t| e.modified?.checked_add(t))
+            .or(e.modified);
     }
     e.size = Some(size);
     e.packed_size = Some(packed);
@@ -148,7 +167,9 @@ fn more_exact_time(f: &mut Fields) -> Option<Duration> {
     for _ in 0..flags & 3 {
         steps = steps >> 8 | (f.u8().ok()? as u64) << 16;
     }
-    Some(Duration::from_nanos(steps * 100 + (flags as u64 >> 2 & 1) * 1_000_000_000))
+    Some(Duration::from_nanos(
+        steps * 100 + (flags as u64 >> 2 & 1) * 1_000_000_000,
+    ))
 }
 
 /// Names with other characters are stored twice: in an old encoding, and then as what to change
@@ -171,7 +192,11 @@ fn unicode_name(name: &[u8]) -> String {
                     2 => out.push(rest.next()? | rest.next()? << 8),
                     _ => {
                         let n = rest.next()?;
-                        let add = if n & 0x80 != 0 { Some(rest.next()?) } else { None };
+                        let add = if n & 0x80 != 0 {
+                            Some(rest.next()?)
+                        } else {
+                            None
+                        };
                         for _ in 0..(n & 0x7F) + 2 {
                             let b = *old.get(out.len())? as u16;
                             out.push(add.map_or(b, |a| (b + a) & 0xFF | high));
@@ -239,19 +264,40 @@ fn read_index5(source: &Source) -> Result<Vec<RarEntry>> {
     Ok(entries)
 }
 
-fn entry5(mut f: Fields, mut extra: Fields, header_flags: u64, start: u64, packed: u64) -> Result<RarEntry> {
+fn entry5(
+    mut f: Fields,
+    mut extra: Fields,
+    header_flags: u64,
+    start: u64,
+    packed: u64,
+) -> Result<RarEntry> {
     let flags = number(&mut f)?;
     let size = number(&mut f)?;
     let attributes = number(&mut f)?;
-    let modified = if flags & 2 != 0 { unix_time(f.u32()? as i64, 0) } else { None };
-    let mut checksum = if flags & 4 != 0 { Some(Expected::Crc32(f.u32()?)) } else { None };
+    let modified = if flags & 2 != 0 {
+        unix_time(f.u32()? as i64, 0)
+    } else {
+        None
+    };
+    let mut checksum = if flags & 4 != 0 {
+        Some(Expected::Crc32(f.u32()?))
+    } else {
+        None
+    };
     let compression = number(&mut f)?;
     let system = number(&mut f)?;
     let name_len = number(&mut f)?;
     let name = f.bytes(usize::try_from(name_len).unwrap_or(usize::MAX))?;
 
     let is_dir = flags & 1 != 0;
-    let mut e = Entry::new(text(name), if is_dir { EntryKind::Directory } else { EntryKind::File });
+    let mut e = Entry::new(
+        text(name),
+        if is_dir {
+            EntryKind::Directory
+        } else {
+            EntryKind::File
+        },
+    );
     if system == 1 {
         e.set_unix_mode(attributes as u32);
     }
@@ -353,15 +399,29 @@ pub(crate) struct RarCursor {
 }
 
 impl RarCursor {
-    pub(crate) fn new(source: Source, index: Arc<RarIndex>, budget: Budget, max_memory: u64) -> Self {
-        RarCursor { source, index, next: 0, data: Data::Closed, unpacker: None, budget, max_memory }
+    pub(crate) fn new(
+        source: Source,
+        index: Arc<RarIndex>,
+        budget: Budget,
+        max_memory: u64,
+    ) -> Self {
+        RarCursor {
+            source,
+            index,
+            next: 0,
+            data: Data::Closed,
+            unpacker: None,
+            budget,
+            max_memory,
+        }
     }
 
     /// Makes the unpacker ready for an entry, after going through all others that this needs.
     fn unpack(&mut self, entry: usize) -> Result<()> {
         let index = self.index.clone();
         let entries = &index.0;
-        let is_packed = |i: &usize| matches!(entries[*i].method, Method::Packed(_)) && entries[*i].packed > 0;
+        let is_packed =
+            |i: &usize| matches!(entries[*i].method, Method::Packed(_)) && entries[*i].packed > 0;
         // Go back to the first file, or to the one that the unpacker is at.
         let current = self.unpacker.as_ref().and_then(|u| u.1);
         if current.is_none() {
@@ -400,7 +460,9 @@ impl RarCursor {
                 Some(u) => u,
                 u => {
                     // The files that follow could need more than the first one.
-                    let solid = entries[i + 1..].iter().take_while(|e| e.is_solid || e.entry.size == Some(0));
+                    let solid = entries[i + 1..]
+                        .iter()
+                        .take_while(|e| e.is_solid || e.entry.size == Some(0));
                     let size = solid.map(|e| e.dictionary).fold(e.dictionary, u64::max);
                     let window = Window::new(size, self.max_memory)?;
                     u.insert((Unpacker::new(input.clone(), version, window), None))
@@ -429,7 +491,10 @@ impl RarCursor {
         self.data = match e.method {
             _ if e.packed == 0 => {
                 let nothing = self.source.section(0, 0);
-                Data::Stored(self.budget.limit(nothing), Checked::new(e.entry.size.unwrap_or(0), None))
+                Data::Stored(
+                    self.budget.limit(nothing),
+                    Checked::new(e.entry.size.unwrap_or(0), None),
+                )
             }
             Method::Stored => {
                 let data = self.source.exact_section(e.start, e.packed)?;
@@ -466,7 +531,10 @@ impl RarCursor {
                 };
                 // After an error, there is no number, so the unpacker is not used any more.
                 let current = number.take().ok_or(AFTER_ERROR)?;
-                let mut data = Unpacked { unpacker: u, budget: &self.budget };
+                let mut data = Unpacked {
+                    unpacker: u,
+                    budget: &self.budget,
+                };
                 let n = match checked {
                     Some(c) => c.read(&mut data, out)?,
                     None => data.read(out)?,
