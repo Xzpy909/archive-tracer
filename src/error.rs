@@ -71,6 +71,9 @@ impl From<Error> for io::Error {
 
 pub(crate) const EARLY_END: Error = Error::Corrupt("it ends too early");
 
+/// For everything that comes after an error in the same packed data.
+pub(crate) const AFTER_ERROR: Error = Error::Corrupt("the data before this could not be unpacked");
+
 pub(crate) fn corrupt<T>(what: &'static str) -> Result<T> {
     Err(Error::Corrupt(what))
 }

@@ -20,7 +20,7 @@ enum FilterKind {
     /// The number of channels.
     Delta(usize),
     /// Targets of calls, and of jumps too if this is true.
-    X86(bool),
+    X86 { jumps: bool, wraps: bool },
     Arm,
     Itanium,
     /// The width of the picture in bytes, and the position of the red byte.
@@ -42,7 +42,7 @@ impl Filter {
     fn apply(&self, data: &mut Vec<u8>, offset: u32) {
         match self.kind {
             FilterKind::Delta(channels) => *data = delta(data, channels),
-            FilterKind::X86(jumps) => x86(data, offset, jumps),
+            FilterKind::X86 { jumps, wraps } => x86(data, offset, jumps, wraps),
             FilterKind::Arm => {
                 for (i, b) in data.chunks_exact_mut(4).enumerate().filter(|(_, b)| b[3] == 0xEB) {
                     let v = u32::from_le_bytes([b[0], b[1], b[2], 0]);
@@ -71,14 +71,16 @@ fn delta(data: &[u8], channels: usize) -> Vec<u8> {
     out
 }
 
-fn x86(data: &mut [u8], offset: u32, jumps: bool) {
+/// `wraps` is whether positions start again after 16 MiB, as from RAR 5 on.
+fn x86(data: &mut [u8], offset: u32, jumps: bool, wraps: bool) {
     const FILE_SIZE: u32 = 1 << 24;
     let mut i = 0;
     while i + 4 < data.len() {
         let b = data[i];
         i += 1;
         if b == 0xE8 || (jumps && b == 0xE9) {
-            let at = (i as u32).wrapping_add(offset) % FILE_SIZE;
+            let at = (i as u32).wrapping_add(offset);
+            let at = if wraps { at % FILE_SIZE } else { at };
             let operand: &mut [u8; 4] = (&mut data[i..i + 4]).try_into().expect("4 bytes");
             let v = u32::from_le_bytes(*operand);
             if v >> 31 == 1 {
@@ -612,8 +614,8 @@ impl Method for Method50 {
                     let len = filter_number50(b)?;
                     let kind = match b.take(3)? {
                         0 => FilterKind::Delta(b.take(5)? as usize + 1),
-                        1 => FilterKind::X86(false),
-                        2 => FilterKind::X86(true),
+                        1 => FilterKind::X86 { jumps: false, wraps: true },
+                        2 => FilterKind::X86 { jumps: true, wraps: true },
                         3 => FilterKind::Arm,
                         _ => return unsupported("unknown RAR filter"),
                     };
@@ -848,7 +850,7 @@ impl Method29 {
         }
         let channels = registers[0] as usize;
         let kind = match self.programs[index].0 {
-            Program::X86(jumps) => FilterKind::X86(jumps),
+            Program::X86(jumps) => FilterKind::X86 { jumps, wraps: false },
             Program::Itanium => FilterKind::Itanium,
             Program::Delta | Program::Audio if channels == 0 || channels > 1024 => {
                 return corrupt("a RAR filter with wrong settings");
@@ -1012,5 +1014,21 @@ impl Method for Method29 {
             }
         }
         Ok(self.is_done)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Behind the first 16 MiB of a file, the two methods differ.
+    #[test]
+    fn targets_far_into_a_file() {
+        let offset = 0x0157_0000;
+        for (wraps, target) in [(false, 0x40u32.wrapping_sub(offset + 1)), (true, 0x40u32.wrapping_sub(0x57_0001))] {
+            let mut data = [0xE8, 0x40, 0, 0, 0, 0];
+            x86(&mut data, offset, false, wraps);
+            assert_eq!(data[1..5], target.to_le_bytes());
+        }
     }
 }

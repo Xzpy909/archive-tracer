@@ -5,7 +5,7 @@ use crate::checksum::{Expected, crc32};
 use crate::codec::rar::{Unpacker, Version};
 use crate::codec::window::Window;
 use crate::entry::{Entry, EntryKind, dos_time, unix_time, windows_time};
-use crate::error::{EARLY_END, Error, Result, corrupt, unsupported};
+use crate::error::{AFTER_ERROR, EARLY_END, Error, Result, corrupt, unsupported};
 use crate::source::{Budget, Limited, Section, Source, read_vec};
 use std::io::{self, Read};
 use std::sync::Arc;
@@ -364,6 +364,9 @@ impl RarCursor {
         let is_packed = |i: &usize| matches!(entries[*i].method, Method::Packed(_)) && entries[*i].packed > 0;
         // Go back to the first file, or to the one that the unpacker is at.
         let current = self.unpacker.as_ref().and_then(|u| u.1);
+        if current.is_none() {
+            self.unpacker = None;
+        }
         let mut todo = Vec::new();
         for i in (0..=entry).rev().filter(is_packed) {
             if current == Some(i) {
@@ -458,14 +461,18 @@ impl RarCursor {
             Data::Closed => Ok(0),
             Data::Stored(data, checked) => Ok(checked.read(data, out)?),
             Data::Packed(checked) => {
-                let Some((u, Some(_))) = &mut self.unpacker else {
-                    return Err(EARLY_END);
+                let Some((u, number)) = &mut self.unpacker else {
+                    return Err(AFTER_ERROR);
                 };
+                // After an error, there is no number, so the unpacker is not used any more.
+                let current = number.take().ok_or(AFTER_ERROR)?;
                 let mut data = Unpacked { unpacker: u, budget: &self.budget };
-                Ok(match checked {
+                let n = match checked {
                     Some(c) => c.read(&mut data, out)?,
                     None => data.read(out)?,
-                })
+                };
+                *number = Some(current);
+                Ok(n)
             }
         }
     }

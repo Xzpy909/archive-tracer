@@ -1,6 +1,6 @@
 //! Access to the file with the archive, and the limits for what comes out of it.
 
-use crate::error::{Error, Result};
+use crate::error::{AFTER_ERROR, Error, Result};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -57,20 +57,27 @@ impl Budget {
     }
 
     pub(crate) fn limit<R: Read>(&self, inner: R) -> Limited<R> {
-        Limited { inner, budget: self.clone() }
+        Limited { inner, budget: self.clone(), failed: false }
     }
 }
 
-/// Counts what is unpacked.
+/// Counts what is unpacked. This also keeps decoders from being used after an error, when their
+/// state makes no sense any more.
 pub(crate) struct Limited<R> {
     inner: R,
     budget: Budget,
+    failed: bool,
 }
 
 impl<R: Read> Read for Limited<R> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.failed {
+            return Err(AFTER_ERROR.into());
+        }
+        self.failed = true;
         let n = self.inner.read(out)?;
         self.budget.spend(n as u64)?;
+        self.failed = false;
         Ok(n)
     }
 }
@@ -126,9 +133,16 @@ impl Read for Section {
         // If another thread panicked while it had the file, only its position may be wrong.
         let mut file = self.source.file.lock().unwrap_or_else(|e| e.into_inner());
         file.seek(SeekFrom::Start(self.pos))?;
-        let n = file.read(&mut out[..n])?;
-        self.pos += n as u64;
-        Ok(n)
+        loop {
+            match file.read(&mut out[..n]) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+                Ok(n) => {
+                    self.pos += n as u64;
+                    return Ok(n);
+                }
+            }
+        }
     }
 }
 
