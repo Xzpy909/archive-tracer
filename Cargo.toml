@@ -1,0 +1,23 @@
+[package]
+name = "archive-tracer"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Reads common archive formats (ZIP, gzip, tar, xz, 7z, RAR) and writes ZIP"
+repository = "https://github.com/Xzpy909/archive-tracer"
+readme = "README.md"
+publish = false
+
+[dependencies]
+
+[lints.rust]
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+
+[profile.release]
+debug = 1
+
+# The decoders are far too slow without optimization to test them on anything of a useful size.
+# Overflow checks and debug assertions stay on.
+[profile.test]
+opt-level = 2

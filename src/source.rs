@@ -1,0 +1,151 @@
+//! Access to the file with the archive, and the limits for what comes out of it.
+
+use crate::error::{Error, Result};
+use std::io::{self, Read, Seek, SeekFrom};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+pub(crate) trait ReadSeek: Read + Seek + Send {}
+impl<T: Read + Seek + Send> ReadSeek for T {}
+
+/// Limits for unpacking, which protect against archives that were made to use up all memory or
+/// all space on the disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Limits {
+    /// How much one pass over an archive may unpack in total, in bytes. This includes data that
+    /// has to be unpacked only to get to what is behind it. There is no such limit by default.
+    pub max_size: Option<u64>,
+    /// How many times larger than the archive the unpacked data may be. This only counts from
+    /// [`free_size`](Self::free_size) on. The default is 2000.
+    pub max_ratio: Option<u64>,
+    /// How much can always be unpacked, whatever the ratio is. The default is 1 GiB.
+    pub free_size: u64,
+    /// How much memory a single decoder may use. Archives say how much they need, which is up to
+    /// 4 GiB in most formats. The default is 4 GiB, and memory is only used as data comes in.
+    pub max_memory: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits { max_size: None, max_ratio: Some(2000), free_size: 1 << 30, max_memory: 1 << 32 }
+    }
+}
+
+/// What may still be unpacked in one pass.
+#[derive(Clone)]
+pub(crate) struct Budget(Arc<AtomicU64>);
+
+impl Budget {
+    pub(crate) fn new(limits: &Limits, packed: u64) -> Self {
+        let by_ratio = match limits.max_ratio {
+            Some(r) => packed.saturating_mul(r).max(limits.free_size),
+            None => u64::MAX,
+        };
+        Budget(Arc::new(AtomicU64::new(by_ratio.min(limits.max_size.unwrap_or(u64::MAX)))))
+    }
+
+    pub(crate) fn spend(&self, n: u64) -> Result<()> {
+        // Only one thread at a time uses this, so there is no need for more than two steps.
+        match self.0.load(Ordering::Relaxed).checked_sub(n) {
+            Some(left) => {
+                self.0.store(left, Ordering::Relaxed);
+                Ok(())
+            }
+            None => Err(Error::LimitExceeded("the archive unpacks to too much data")),
+        }
+    }
+
+    pub(crate) fn limit<R: Read>(&self, inner: R) -> Limited<R> {
+        Limited { inner, budget: self.clone() }
+    }
+}
+
+/// Counts what is unpacked.
+pub(crate) struct Limited<R> {
+    inner: R,
+    budget: Budget,
+}
+
+impl<R: Read> Read for Limited<R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(out)?;
+        self.budget.spend(n as u64)?;
+        Ok(n)
+    }
+}
+
+/// The file with the archive. Several readers can use it at the same time.
+#[derive(Clone)]
+pub(crate) struct Source {
+    file: Arc<Mutex<Box<dyn ReadSeek>>>,
+    pub(crate) len: u64,
+}
+
+impl Source {
+    pub(crate) fn new(mut file: Box<dyn ReadSeek>) -> Result<Self> {
+        let len = file.seek(SeekFrom::End(0))?;
+        Ok(Source { file: Arc::new(Mutex::new(file)), len })
+    }
+
+    /// Reads from `start` on, but no more than `len` bytes.
+    pub(crate) fn section(&self, start: u64, len: u64) -> Section {
+        let end = start.saturating_add(len).min(self.len);
+        Section { source: self.clone(), pos: start.min(end), end }
+    }
+
+    /// Like `section`, but fails if the file does not have it all.
+    pub(crate) fn exact_section(&self, start: u64, len: u64) -> Result<Section> {
+        match start.checked_add(len) {
+            Some(end) if end <= self.len => Ok(self.section(start, len)),
+            _ => Err(crate::error::EARLY_END),
+        }
+    }
+
+    pub(crate) fn array<const N: usize>(&self, start: u64) -> Result<[u8; N]> {
+        let mut out = [0; N];
+        self.section(start, N as u64).read_exact(&mut out)?;
+        Ok(out)
+    }
+}
+
+/// A part of the file.
+#[derive(Clone)]
+pub(crate) struct Section {
+    source: Source,
+    pub(crate) pos: u64,
+    pub(crate) end: u64,
+}
+
+impl Read for Section {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let n = (out.len() as u64).min(self.end - self.pos) as usize;
+        if n == 0 {
+            return Ok(0);
+        }
+        // If another thread panicked while it had the file, only its position may be wrong.
+        let mut file = self.source.file.lock().unwrap_or_else(|e| e.into_inner());
+        file.seek(SeekFrom::Start(self.pos))?;
+        let n = file.read(&mut out[..n])?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+/// Reads bytes and throws them away. Fails if there are not enough.
+pub(crate) fn skip(from: &mut dyn Read, mut n: u64) -> io::Result<()> {
+    let mut buf = [0; 1 << 13];
+    while n > 0 {
+        let now = n.min(buf.len() as u64) as usize;
+        from.read_exact(&mut buf[..now])?;
+        n -= now as u64;
+    }
+    Ok(())
+}
+
+/// Reads `n` bytes. Memory is only used for bytes that are there.
+pub(crate) fn read_vec(from: impl Read, n: u64) -> Result<Vec<u8>> {
+    let mut v = Vec::new();
+    from.take(n).read_to_end(&mut v)?;
+    if v.len() as u64 == n { Ok(v) } else { Err(crate::error::EARLY_END) }
+}
