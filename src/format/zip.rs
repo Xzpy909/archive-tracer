@@ -11,9 +11,11 @@ use crate::codec::xz::Xz;
 use crate::crypto::zip::{ZipAes, ZipCrypto};
 use crate::entry::{Entry, EntryKind, dos_time, unix_time, windows_time};
 use crate::error::{Error, Result, corrupt, unsupported};
+use crate::names::Names;
 use crate::source::{Budget, ListMemory, Source, read_vec};
 use std::io::{self, Read};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 pub(crate) const LOCAL: u32 = 0x0403_4B50;
 pub(crate) const CENTRAL: u32 = 0x0201_4B50;
@@ -50,6 +52,8 @@ pub(crate) struct ZipEntry {
 struct Directory {
     start: u64,
     size: u64,
+    /// How many entries there are.
+    count: u64,
     /// How many bytes are in the file before the archive starts.
     base: u64,
 }
@@ -84,7 +88,7 @@ fn find_directory(source: &Source) -> Result<Directory> {
     };
     let mut f = Fields(&tail[i + 4..]);
     let disks = (f.u16()?, f.u16()?);
-    let (_, count) = (f.u16()?, f.u16()?);
+    let (_, mut count) = (f.u16()?, f.u16()? as u64);
     let mut size = f.u32()? as u64;
     let mut offset = f.u32()? as u64;
     let end = tail_start + i as u64;
@@ -96,7 +100,8 @@ fn find_directory(source: &Source) -> Result<Directory> {
     {
         let mut f = Fields(&h[16..]);
         split = (f.u32()?, f.u32()?) != (0, 0);
-        f.bytes(16)?;
+        f.bytes(8)?;
+        count = f.u64()?;
         size = f.u64()?;
         offset = f.u64()?;
         directory_end = at;
@@ -112,12 +117,14 @@ fn find_directory(source: &Source) -> Result<Directory> {
         Ok(Directory {
             start,
             size,
+            count,
             base: start - offset,
         })
     } else if is_there(offset) {
         Ok(Directory {
             start: offset,
             size,
+            count,
             base: 0,
         })
     } else {
@@ -149,33 +156,62 @@ fn find_end64(source: &Source, end: u64) -> Result<Option<(u64, [u8; 56])>> {
     corrupt("the end of the ZIP archive is not where it should be")
 }
 
-pub(crate) fn read_index(source: &Source, memory: &mut ListMemory) -> Result<Vec<ZipEntry>> {
+/// Reads the list of entries. If only a part of it can be read, this also returns why.
+pub(crate) fn read_index(
+    source: &Source,
+    memory: &mut ListMemory,
+    names: &mut Names,
+) -> Result<(Vec<ZipEntry>, Option<Error>)> {
     let d = find_directory(source)?;
-    let mut input = Input::new(source.exact_section(d.start, d.size)?);
     let mut entries = Vec::new();
+    let result = read_entries(source, &d, memory, names, &mut entries);
+    let damage = super::damage(result, &entries)?;
+    Ok((entries, damage))
+}
+
+fn read_entries(
+    source: &Source,
+    d: &Directory,
+    memory: &mut ListMemory,
+    names: &mut Names,
+    entries: &mut Vec<ZipEntry>,
+) -> Result<()> {
+    let mut input = Input::new(source.exact_section(d.start, d.size)?);
     while !input.is_at_end()? {
-        let h = input.array::<46>()?;
-        if h[..4] != CENTRAL.to_le_bytes() {
-            if entries.is_empty() {
-                return corrupt("not a header of a ZIP entry");
-            }
+        let start = input.array::<46>();
+        // Some programs only store the lower bits of the number, if there are too many entries.
+        let n = entries.len() as u64;
+        let has_all = n == d.count || n & 0xFFFF == d.count;
+        let h = match start {
+            Ok(h) if h[..4] == CENTRAL.to_le_bytes() => h,
             // A signature can follow the entries.
-            break;
-        }
+            Ok(_) | Err(Error::Corrupt(_)) if has_all => return Ok(()),
+            Ok(_) => return corrupt("not a header of a ZIP entry"),
+            Err(e) => return Err(e),
+        };
         let len = |at: usize| u16::from_le_bytes([h[at], h[at + 1]]) as usize;
         let mut rest = vec![0; len(28) + len(30) + len(32)];
         input.exact(&mut rest)?;
         let (name, rest) = rest.split_at(len(28));
-        let e = entry(&h, name, &rest[..len(30)], d.base)?;
+        let e = entry(&h, name, &rest[..len(30)], d.base, names)?;
         // The list for the caller has it once more.
         memory.spend_for::<ZipEntry>(1)?;
         memory.spend(2 * e.entry.memory())?;
         entries.push(e);
     }
-    Ok(entries)
+    if (entries.len() as u64) < d.count {
+        return corrupt("the list of entries is not complete");
+    }
+    Ok(())
 }
 
-fn entry(h: &[u8; 46], name: &[u8], extra: &[u8], base: u64) -> Result<ZipEntry> {
+fn entry(
+    h: &[u8; 46],
+    name: &[u8],
+    extra: &[u8],
+    base: u64,
+    names: &mut Names,
+) -> Result<ZipEntry> {
     let mut f = Fields(&h[4..]);
     let made_by = f.u16()?;
     let _needed = f.u16()?;
@@ -194,7 +230,7 @@ fn entry(h: &[u8; 46], name: &[u8], extra: &[u8], base: u64) -> Result<ZipEntry>
     let mut path = if flags & 0x800 != 0 {
         super::text(name)
     } else {
-        old_text(name)
+        names.decode(name)
     };
     let mut modified = dos_time(time);
     let mut crypt = match flags & 0x41 {
@@ -205,6 +241,8 @@ fn entry(h: &[u8; 46], name: &[u8], extra: &[u8], base: u64) -> Result<ZipEntry>
         _ => Crypt::Unknown,
     };
     let mut has_crc = true;
+    let mut created = None;
+    let mut local_time = modified.is_some();
     let mut extra = Fields(extra);
     // Some programs leave a few bytes at the end, which do not matter.
     while let (Ok(id), Ok(len)) = (extra.u16(), extra.u16()) {
@@ -229,9 +267,14 @@ fn entry(h: &[u8; 46], name: &[u8], extra: &[u8], base: u64) -> Result<ZipEntry>
                     && let Ok(t) = x.u32()
                 {
                     modified = unix_time(t as i32 as i64, 0);
+                    local_time = false;
                 }
             }
-            0x000A if modified_from_ntfs(data).is_some() => modified = modified_from_ntfs(data),
+            0x000A => {
+                if let Some((m, c)) = times_from_ntfs(data) {
+                    (modified, created, local_time) = (Some(m), c, false);
+                }
+            }
             0x9901 if method == 99 && matches!(crypt, Crypt::Old(_)) => {
                 let version = x.u16()?;
                 x.bytes(2)?;
@@ -282,7 +325,11 @@ fn entry(h: &[u8; 46], name: &[u8], extra: &[u8], base: u64) -> Result<ZipEntry>
     }
     e.size = Some(size);
     e.packed_size = Some(packed);
-    e.modified = modified;
+    (e.modified, e.created, e.local_time) = (modified, created, local_time);
+    // MS-DOS, and two file systems of Windows.
+    if matches!(system, 0 | 10 | 14) {
+        e.set_attributes(attributes);
+    }
     e.encrypted = flags & 1 != 0;
     let start = start
         .checked_add(base)
@@ -299,34 +346,20 @@ fn entry(h: &[u8; 46], name: &[u8], extra: &[u8], base: u64) -> Result<ZipEntry>
     })
 }
 
-fn modified_from_ntfs(data: &[u8]) -> Option<std::time::SystemTime> {
+/// When the file was modified, and when it was made.
+fn times_from_ntfs(data: &[u8]) -> Option<(SystemTime, Option<SystemTime>)> {
     let mut f = Fields(data.get(4..)?);
     while let (Ok(tag), Ok(len)) = (f.u16(), f.u16()) {
         let data = f.bytes(len as usize).ok()?;
         if tag == 1 {
-            return windows_time(Fields(data).u64().ok()?);
+            let mut f = Fields(data);
+            let modified = windows_time(f.u64().ok()?)?;
+            let _last_read = f.u64();
+            let created = f.u64().ok().filter(|t| *t != 0).and_then(windows_time);
+            return Some((modified, created));
         }
     }
     None
-}
-
-/// Names without the mark for UTF-8 are in the encoding of MS-DOS, unless they are UTF-8 anyway.
-fn old_text(name: &[u8]) -> String {
-    const HIGH: &str = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐\
-        └┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\u{A0}";
-    if let Ok(s) = std::str::from_utf8(name) {
-        return s.to_owned();
-    }
-    let high: Vec<char> = HIGH.chars().collect();
-    name.iter()
-        .map(|&b| {
-            if b < 128 {
-                b as char
-            } else {
-                high[b as usize - 128]
-            }
-        })
-        .collect()
 }
 
 /// The smallest entry that a password can be tried on.

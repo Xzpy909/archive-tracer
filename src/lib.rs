@@ -71,6 +71,7 @@ mod entry;
 mod error;
 mod extract;
 mod format;
+mod names;
 mod source;
 mod zip_writer;
 
@@ -81,6 +82,7 @@ pub use entry::{Entry, EntryKind};
 pub use error::{Error, Result};
 pub use extract::ExtractReport;
 pub use extract_tracer::{Existing, ExtractHandler, ExtractOptions, SkipReason, Stop};
+pub use names::NameEncoding;
 pub use source::Limits;
 pub use zip_writer::{FileOptions, ZipWriter};
 

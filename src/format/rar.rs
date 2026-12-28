@@ -8,6 +8,7 @@ use crate::crypto::aes::Block;
 use crate::crypto::rar::{Crypt5, decrypt4};
 use crate::entry::{Entry, EntryKind, dos_time, unix_time, windows_time};
 use crate::error::{AFTER_ERROR, EARLY_END, Error, Result, corrupt, unsupported};
+use crate::names::Names;
 use crate::source::{Budget, Limited, ListMemory, Source};
 use std::io::{self, Read};
 use std::sync::Arc;
@@ -60,6 +61,10 @@ impl RarIndex {
         self.0.iter().map(|e| &e.entry)
     }
 
+    pub(crate) fn entries_mut(&mut self) -> impl Iterator<Item = &mut Entry> {
+        self.0.iter_mut().map(|e| &mut e.entry)
+    }
+
     /// The encrypted file that a password can be tried on in the shortest time.
     pub(crate) fn easiest_encrypted(&self) -> Option<usize> {
         let entries = self.0.iter().enumerate();
@@ -86,14 +91,21 @@ fn spend(memory: &mut ListMemory, e: &RarEntry) -> Result<()> {
     memory.spend(2 * e.entry.memory())
 }
 
-pub(crate) fn read_index(source: &Source, memory: &mut ListMemory) -> Result<RarIndex> {
+/// Reads the headers of all entries. If only a part of them can be read, this also returns why.
+pub(crate) fn read_index(
+    source: &Source,
+    memory: &mut ListMemory,
+    names: &mut Names,
+) -> Result<(RarIndex, Option<Error>)> {
     let magic = source.array::<8>(0)?;
-    if magic == MAGIC5 {
-        read_index5(source, memory)
+    let mut entries = Vec::new();
+    let result = if magic == MAGIC5 {
+        read_index5(source, memory, &mut entries)
     } else {
-        read_index4(source, memory)
-    }
-    .map(RarIndex)
+        read_index4(source, memory, names, &mut entries)
+    };
+    let damage = super::damage(result, &entries)?;
+    Ok((RarIndex(entries), damage))
 }
 
 /// Reads the headers of an archive, which can be encrypted.
@@ -189,8 +201,14 @@ fn is_unsure(crypt: Crypt, source: &Source) -> Result<bool> {
     })
 }
 
-fn read_index4(source: &Source, memory: &mut ListMemory) -> Result<Vec<RarEntry>> {
-    let mut entries = Vec::new();
+fn read_index4(
+    source: &Source,
+    memory: &mut ListMemory,
+    names: &mut Names,
+    entries: &mut Vec<RarEntry>,
+) -> Result<()> {
+    // Before version 3, archives had no mark at their end.
+    let mut may_end = true;
     let mut headers = Headers {
         source,
         pos: MAGIC4.len() as u64,
@@ -218,22 +236,27 @@ fn read_index4(source: &Source, memory: &mut ListMemory) -> Result<Vec<RarEntry>
             0x73 if flags & 0x80 != 0 => headers.encrypt(Crypt::V4(None))?,
             // A file, or something else with the same header, such as a comment.
             0x74 | 0x7A => {
-                let e = entry4(&mut f, flags, headers.pos)?;
+                let e = entry4(&mut f, flags, headers.pos, names)?;
                 data_size = e.packed;
                 if kind == 0x74 {
+                    may_end &= !matches!(e.method, Method::Packed(_));
                     spend(memory, &e)?;
                     entries.push(e);
                 }
             }
-            0x7B => break,
+            0x7B => return Ok(()),
             _ => {}
         }
         headers.skip(data_size)?;
     }
-    Ok(entries)
+    if may_end && headers.pos <= source.len {
+        Ok(())
+    } else {
+        Err(EARLY_END)
+    }
 }
 
-fn entry4(f: &mut Fields, flags: u16, start: u64) -> Result<RarEntry> {
+fn entry4(f: &mut Fields, flags: u16, start: u64, names: &mut Names) -> Result<RarEntry> {
     let mut packed = f.u32()? as u64;
     let mut size = f.u32()? as u64;
     let system = f.u8()?;
@@ -251,7 +274,7 @@ fn entry4(f: &mut Fields, flags: u16, start: u64) -> Result<RarEntry> {
     let name = if flags & 0x200 != 0 {
         unicode_name(name)
     } else {
-        text(name)
+        names.decode(name)
     };
     let is_dir = flags & 0xE0 == 0xE0;
     let mut e = Entry::new(
@@ -262,7 +285,8 @@ fn entry4(f: &mut Fields, flags: u16, start: u64) -> Result<RarEntry> {
             EntryKind::File
         },
     );
-    if system == 3 {
+    let is_unix = system == 3;
+    if is_unix {
         e.set_unix_mode(attributes);
     } else if attributes & 0x10 != 0 && system <= 2 {
         e.kind = EntryKind::Directory;
@@ -274,9 +298,16 @@ fn entry4(f: &mut Fields, flags: u16, start: u64) -> Result<RarEntry> {
     };
     e.modified = dos_time(time);
     if flags & 0x1000 != 0 {
-        e.modified = more_exact_time(f)
-            .and_then(|t| e.modified?.checked_add(t))
-            .or(e.modified);
+        more_exact_times(f, &mut e);
+    }
+    if is_unix {
+        // RAR stores when the file was last changed in any way there.
+        e.created = None;
+    }
+    e.local_time = e.modified.is_some();
+    // MS-DOS, OS/2 and Windows.
+    if system <= 2 {
+        e.set_attributes(attributes);
     }
     e.size = Some(size);
     e.packed_size = Some(packed);
@@ -304,19 +335,29 @@ fn entry4(f: &mut Fields, flags: u16, start: u64) -> Result<RarEntry> {
     })
 }
 
-/// What has to be added to the time of modification, which has steps of 2 s.
-fn more_exact_time(f: &mut Fields) -> Option<Duration> {
-    let flags = f.u16().ok()? >> 12;
-    if flags & 8 == 0 {
-        return None;
+/// Reads more digits for the time of modification, which has steps of 2 s, and other times.
+fn more_exact_times(f: &mut Fields, e: &mut Entry) {
+    let Ok(flags) = f.u16() else {
+        return;
+    };
+    // Four bits for each: when it was modified, made, and last read, and when it was packed.
+    let mut next = |shift: u32, start: Option<SystemTime>| -> Option<SystemTime> {
+        let flags = flags >> shift & 15;
+        if flags & 8 == 0 {
+            return None;
+        }
+        let start = start.or_else(|| dos_time(f.u32().ok()?));
+        let mut steps = 0;
+        for _ in 0..flags & 3 {
+            steps = steps >> 8 | (f.u8().ok()? as u64) << 16;
+        }
+        let more = steps * 100 + (flags as u64 >> 2 & 1) * 1_000_000_000;
+        start?.checked_add(Duration::from_nanos(more))
+    };
+    if e.modified.is_some() {
+        e.modified = next(12, e.modified).or(e.modified);
+        e.created = next(8, None);
     }
-    let mut steps = 0;
-    for _ in 0..flags & 3 {
-        steps = steps >> 8 | (f.u8().ok()? as u64) << 16;
-    }
-    Some(Duration::from_nanos(
-        steps * 100 + (flags as u64 >> 2 & 1) * 1_000_000_000,
-    ))
 }
 
 /// Names with other characters are stored twice: in an old encoding, and then as what to change
@@ -370,8 +411,11 @@ fn number(f: &mut Fields) -> Result<u64> {
     corrupt("impossible number in a RAR header")
 }
 
-fn read_index5(source: &Source, memory: &mut ListMemory) -> Result<Vec<RarEntry>> {
-    let mut entries = Vec::new();
+fn read_index5(
+    source: &Source,
+    memory: &mut ListMemory,
+    entries: &mut Vec<RarEntry>,
+) -> Result<()> {
     let mut headers = Headers {
         source,
         pos: MAGIC5.len() as u64,
@@ -412,12 +456,13 @@ fn read_index5(source: &Source, memory: &mut ListMemory) -> Result<Vec<RarEntry>
                 };
                 headers.encrypt(crypt)?;
             }
-            5 => break,
+            5 => return Ok(()),
             _ => {}
         }
         headers.skip(data_size)?;
     }
-    Ok(entries)
+    // There always is a header for the end.
+    Err(EARLY_END)
 }
 
 /// Reads how a file or the headers are encrypted. Returns None for unknown kinds.
@@ -478,6 +523,8 @@ fn entry5(
     );
     if system == 1 {
         e.set_unix_mode(attributes as u32);
+    } else {
+        e.set_attributes(attributes as u32);
     }
     e.modified = modified;
     e.size = if flags & 8 != 0 { None } else { Some(size) };
@@ -498,7 +545,12 @@ fn entry5(
                     checksum = Some(Expected::Blake2sp(hash));
                 }
             }
-            3 => e.modified = exact_time5(x)?.or(e.modified),
+            3 => {
+                let (modified, created) = exact_times5(x)?;
+                e.modified = modified.or(e.modified);
+                // On Unix, RAR stores when the file was last changed in any way instead.
+                e.created = created.filter(|_| system != 1);
+            }
             5 => {
                 e.kind = match number(&mut x)? {
                     1..=3 => EntryKind::Symlink,
@@ -544,22 +596,32 @@ fn entry5(
     })
 }
 
-fn exact_time5(mut x: Fields) -> Result<Option<SystemTime>> {
+/// When a file was modified, and when it was made.
+fn exact_times5(mut x: Fields) -> Result<(Option<SystemTime>, Option<SystemTime>)> {
     let flags = number(&mut x)?;
-    if flags & 2 == 0 {
-        return Ok(None);
-    }
+    // The third one is when it was last read.
+    let has = [2, 4, 8].map(|bit| flags & bit != 0);
+    let mut times = [None; 3];
     if flags & 1 == 0 {
-        return Ok(windows_time(x.u64()?));
+        for (t, _) in times.iter_mut().zip(has).filter(|(_, has)| *has) {
+            *t = windows_time(x.u64()?);
+        }
+        return Ok((times[0], times[1]));
     }
-    let seconds = x.u32()? as i64;
-    let mut nanos = 0;
-    if flags & 0x10 != 0 {
-        // The other times are between these two numbers.
-        x.bytes(4 * (flags >> 2 & 3).count_ones() as usize)?;
-        nanos = x.u32()? & 0x3FFF_FFFF;
+    let mut seconds = [0; 3];
+    for (s, _) in seconds.iter_mut().zip(has).filter(|(_, has)| *has) {
+        *s = x.u32()? as i64;
     }
-    Ok(unix_time(seconds, nanos.min(999_999_999)))
+    for i in (0..3).filter(|i| has[*i]) {
+        // The parts of a second come behind all of the seconds.
+        let nanos = if flags & 0x10 != 0 {
+            x.u32()? & 0x3FFF_FFFF
+        } else {
+            0
+        };
+        times[i] = unix_time(seconds[i], nanos.min(999_999_999));
+    }
+    Ok((times[0], times[1]))
 }
 
 /// Where the data of the current file comes from.

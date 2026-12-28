@@ -10,6 +10,18 @@ library may have to be adapted. A change of the last number does not.
   `Archive::check_password` tries it.
 - `Error::WrongPassword` and `Error::WrongPasswordOrDamaged` are new. The second one is for formats
   where nobody can know which of the two it is.
+- Old names in Japanese ZIP and RAR archives are recognized. `Archive::set_name_encoding` chooses
+  another encoding for old names, such as those of Central Europe.
+- If a list of entries is damaged or cut off, `Archive::entries`, `Walk::next_entry` and unpacking
+  give an error at its end. ZIP and RAR archives looked complete before. `Archive::known_entries` has
+  the entries that could be found, also for tar archives.
+- Images of disks and other files that start with zeros are not taken for empty tar archives any more.
+- Files without a name in a 7z archive get the name of the archive.
+- `Entry` has `created`, `hidden` and `read_only`, and unpacking on Windows sets them.
+- `Entry::local_time` says that a time has no time zone, and `Archive::set_local_time` corrects such
+  times.
+- `Error::RatioExceeded` is new, and was `Error::LimitExceeded` before. After it, a program can ask,
+  and go on with `Archive::set_limits`.
 - Changed: `Error::Encrypted` now means that a password is needed, and that there is none.
 - Changed: `Archive::open_with` and `Archive::from_reader` take `OpenOptions` or, as before, `Limits`.
   `Default::default()` has to say which of them it means.

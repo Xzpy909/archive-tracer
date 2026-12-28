@@ -28,11 +28,38 @@ pub enum Error {
     WrongPasswordOrDamaged,
     /// Unpacking would exceed one of the [`Limits`](crate::Limits).
     LimitExceeded(&'static str),
+    /// The archive unpacks to more than [`Limits::max_ratio`](crate::Limits::max_ratio) allows. It
+    /// may be made to fill up the disk, but it can also contain something that is mostly empty,
+    /// such as the image of a disk. To unpack it anyway, change the limit with
+    /// [`Archive::set_limits`](crate::Archive::set_limits), and start again.
+    RatioExceeded,
     /// The caller asked for something impossible, such as an entry with an invalid name.
     InvalidInput(String),
 }
 
 impl Error {
+    /// The same error once more.
+    pub(crate) fn again(&self) -> Error {
+        match self {
+            Error::Io(e) => Error::Io(io::Error::new(e.kind(), e.to_string())),
+            Error::UnknownFormat => Error::UnknownFormat,
+            Error::Corrupt(what) => Error::Corrupt(what),
+            Error::Checksum => Error::Checksum,
+            Error::Unsupported(what) => Error::Unsupported(what.clone()),
+            Error::Encrypted => Error::Encrypted,
+            Error::WrongPassword => Error::WrongPassword,
+            Error::WrongPasswordOrDamaged => Error::WrongPasswordOrDamaged,
+            Error::LimitExceeded(what) => Error::LimitExceeded(what),
+            Error::RatioExceeded => Error::RatioExceeded,
+            Error::InvalidInput(what) => Error::InvalidInput(what.clone()),
+        }
+    }
+
+    /// Whether this says that the archive is damaged.
+    pub(crate) fn is_damage(&self) -> bool {
+        matches!(self, Error::Corrupt(_) | Error::Checksum)
+    }
+
     /// For an error in data that was decrypted with a password that may be wrong.
     pub(crate) fn or_wrong_password(self) -> Self {
         match self {
@@ -67,6 +94,9 @@ impl fmt::Display for Error {
                 f.write_str("wrong password, or the archive is damaged")
             }
             Error::LimitExceeded(what) => write!(f, "limit exceeded: {what}"),
+            Error::RatioExceeded => {
+                f.write_str("limit exceeded: the unpacked data is far larger than the archive")
+            }
             Error::InvalidInput(what) => f.write_str(what),
         }
     }

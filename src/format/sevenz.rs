@@ -516,6 +516,7 @@ struct File {
     is_empty_file: bool,
     is_deletion: bool,
     modified: Option<u64>,
+    created: Option<u64>,
     attributes: Option<u32>,
 }
 
@@ -572,14 +573,14 @@ fn read_files(f: &mut Fields, memory: &mut ListMemory) -> Result<Vec<File>> {
                     f.name = Some(String::from_utf16_lossy(&name));
                 }
             }
-            20 | 21 => {
+            18 | 20 | 21 => {
                 let has = p.optional_bits(n)?;
                 not_external(&mut p)?;
                 for (f, _) in files.iter_mut().zip(has).filter(|(_, has)| *has) {
-                    if id == 20 {
-                        f.modified = Some(p.u64()?);
-                    } else {
-                        f.attributes = Some(p.u32()?);
+                    match id {
+                        18 => f.created = Some(p.u64()?),
+                        20 => f.modified = Some(p.u64()?),
+                        _ => f.attributes = Some(p.u32()?),
                     }
                 }
             }
@@ -588,10 +589,12 @@ fn read_files(f: &mut Fields, memory: &mut ListMemory) -> Result<Vec<File>> {
     }
 }
 
+/// `unnamed` is what to call files without a name. 7-Zip makes them from the output of programs.
 pub(crate) fn read_index(
     source: &Source,
     max_memory: u64,
     memory: &mut ListMemory,
+    unnamed: &str,
 ) -> Result<SevenZIndex> {
     let h = source.array::<32>(0)?;
     if h[..6] != MAGIC {
@@ -622,7 +625,7 @@ pub(crate) fn read_index(
     for _ in 0..8 {
         let mut f = Fields(&header);
         match f.number()? {
-            1 => return read_header(&mut f, memory),
+            1 => return read_header(&mut f, memory, unnamed),
             23 => {
                 let (folders, _) = read_streams(&mut f, memory)?;
                 let [folder] = &folders[..] else {
@@ -656,7 +659,7 @@ pub(crate) fn read_index(
     wrong_header()
 }
 
-fn read_header(f: &mut Fields, memory: &mut ListMemory) -> Result<SevenZIndex> {
+fn read_header(f: &mut Fields, memory: &mut ListMemory, unnamed: &str) -> Result<SevenZIndex> {
     let mut id = f.number()?;
     if id == 2 {
         // Properties of the archive, none of which are in use.
@@ -695,8 +698,17 @@ fn read_header(f: &mut Fields, memory: &mut ListMemory) -> Result<SevenZIndex> {
     });
     let mut places = places.peekable();
     let mut entries = Vec::new();
+    let mut unnamed_count = 0;
     for file in files {
-        let name = file.name.unwrap_or_default();
+        let is_dir = file.has_no_data && !file.is_empty_file;
+        let mut name = file.name.unwrap_or_default();
+        if name.is_empty() && !is_dir {
+            unnamed_count += 1;
+            name = match unnamed_count {
+                1 => unnamed.to_owned(),
+                n => format!("{unnamed} ({n})"),
+            };
+        }
         let place = if file.has_no_data {
             None
         } else {
@@ -705,7 +717,6 @@ fn read_header(f: &mut Fields, memory: &mut ListMemory) -> Result<SevenZIndex> {
         if place.is_none() && !file.has_no_data {
             return wrong_header();
         }
-        let is_dir = file.has_no_data && !file.is_empty_file;
         let mut e = Entry::new(
             name,
             if is_dir {
@@ -717,8 +728,11 @@ fn read_header(f: &mut Fields, memory: &mut ListMemory) -> Result<SevenZIndex> {
         if let Some(a) = file.attributes {
             if a & 0x8000 != 0 {
                 e.set_unix_mode(a >> 16);
-            } else if a & 0x400 != 0 && !is_dir {
-                e.kind = EntryKind::Symlink;
+            } else {
+                e.set_attributes(a);
+                if a & 0x400 != 0 && !is_dir {
+                    e.kind = EntryKind::Symlink;
+                }
             }
         }
         if file.is_deletion {
@@ -726,6 +740,7 @@ fn read_header(f: &mut Fields, memory: &mut ListMemory) -> Result<SevenZIndex> {
             e.kind = EntryKind::Other;
         }
         e.modified = file.modified.and_then(windows_time);
+        e.created = file.created.and_then(windows_time);
         if let Some(p) = place {
             e.size = Some(p.size);
             let folder = &folders[p.folder];

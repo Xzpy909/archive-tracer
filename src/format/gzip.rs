@@ -1,6 +1,6 @@
 //! gzip files.
 
-use super::{text, until_zero};
+use super::until_zero;
 use crate::checksum::crc32;
 use crate::codec::inflate::Inflate;
 use crate::codec::input::Input;
@@ -10,7 +10,8 @@ use std::io::{self, Read};
 
 /// What the header of a gzip file says.
 pub(crate) struct Header {
-    pub(crate) name: Option<String>,
+    /// Officially in Latin-1.
+    pub(crate) name: Option<Vec<u8>>,
     pub(crate) time: u32,
 }
 
@@ -47,7 +48,7 @@ fn header<R: Read>(input: &mut Input<R>) -> Result<Header> {
                 }
             }
             if flag == 8 {
-                name = Some(text(until_zero(&field)));
+                name = Some(until_zero(&field).to_vec());
             }
         }
     }

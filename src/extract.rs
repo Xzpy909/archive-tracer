@@ -37,8 +37,10 @@ impl Item for Entry {
     fn details(&self) -> Details {
         Details {
             modified: self.modified,
+            created: self.created,
             mode: self.mode,
-            ..Details::default()
+            hidden: self.hidden,
+            read_only: self.read_only,
         }
     }
 }

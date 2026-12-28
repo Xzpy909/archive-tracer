@@ -244,10 +244,7 @@ fn enormous_files() {
         l.free_size = 1000;
         l.max_ratio = Some(10);
     };
-    assert!(matches!(
-        extract(by_ratio),
-        (Err(Error::LimitExceeded(_)), 0)
-    ));
+    assert!(matches!(extract(by_ratio), (Err(Error::RatioExceeded), 0)));
 }
 
 fn pax(records: &[(&str, &str)]) -> Vec<u8> {
@@ -378,5 +375,5 @@ fn enormous_holes() {
         Some(9_000_000_000_000)
     );
     let error = std::io::copy(&mut walk, &mut std::io::sink()).unwrap_err();
-    assert!(matches!(Error::from(error), Error::LimitExceeded(_)));
+    assert!(matches!(Error::from(error), Error::RatioExceeded));
 }

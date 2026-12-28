@@ -36,11 +36,20 @@ pub struct Entry {
     pub packed_size: Option<u64>,
     /// When the file was modified.
     ///
-    /// Some archives store the local time of the computer that made them, but not the time zone.
-    /// Such times are given as if they were in UTC.
+    /// If [`local_time`](Self::local_time) is set, this is not exact.
     pub modified: Option<SystemTime>,
+    /// When the file was made, if the archive has that.
+    pub created: Option<SystemTime>,
+    /// Whether the archive has the local time of the computer that made it, but not the time zone.
+    /// Such times are given as if they were in UTC, until
+    /// [`Archive::set_local_time`](crate::Archive::set_local_time) corrects them.
+    pub local_time: bool,
     /// The permissions as in Unix, with the bits `0o7777`.
     pub mode: Option<u32>,
+    /// Whether Windows hides it.
+    pub hidden: bool,
+    /// Whether Windows protects it from changes.
+    pub read_only: bool,
     /// Where a link points to, or which file is copied, if the archive has this apart from the data. Otherwise the data of
     /// the link is the target.
     pub link_target: Option<String>,
@@ -56,7 +65,11 @@ impl Entry {
             size: Some(0),
             packed_size: None,
             modified: None,
+            created: None,
+            local_time: false,
             mode: None,
+            hidden: false,
+            read_only: false,
             link_target: None,
             encrypted: false,
         }
@@ -76,6 +89,21 @@ impl Entry {
     /// Whether this is a file.
     pub fn is_file(&self) -> bool {
         self.kind == EntryKind::File
+    }
+
+    /// Sets what Windows calls attributes.
+    pub(crate) fn set_attributes(&mut self, attributes: u32) {
+        self.read_only = attributes & 1 != 0;
+        self.hidden = attributes & 2 != 0;
+    }
+
+    /// Makes the times exact, if they are not.
+    pub(crate) fn correct_times(&mut self, to_utc: &dyn Fn(SystemTime) -> SystemTime) {
+        if self.local_time {
+            self.modified = self.modified.map(to_utc);
+            self.created = self.created.map(to_utc);
+            self.local_time = false;
+        }
     }
 
     /// Sets the kind and the permissions from a Unix mode with the kind in its upper bits.

@@ -72,6 +72,8 @@ other programs. For writing encrypted archives, a library that experts have chec
   official format, so that other programs can open them.
 - Archives larger than the memory of the computer.
 - Verify the checksums that archives contain.
+- Say when a part of an archive is missing, and still list and unpack the rest.
+- Read names in old encodings. Japanese ones are recognized, and a program can choose others.
 - When unpacking, a program can decide what happens to files that exist, go on after a damaged file,
   show the progress, and stop.
 - A file that cannot be read to its end does not spoil a new ZIP. It is left out, and the rest goes on.

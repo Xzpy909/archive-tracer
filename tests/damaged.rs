@@ -19,14 +19,19 @@ fn read_all(name: &str, file: Vec<u8>) -> archive_tracer::Result<Vec<Vec<u8>>> {
     let _ = archive.entries();
     let mut walk = archive.walk()?;
     let mut all = Vec::new();
-    while walk.next_entry()?.is_some() {
+    loop {
+        match walk.next_entry() {
+            Ok(Some(_)) => {}
+            // The only checksum is behind all files.
+            Err(e) if name.contains(".tar.") => return Err(e),
+            _ => return Ok(all),
+        }
         let mut data = Vec::new();
         // Go on after an error, as a program could do that.
         if walk.read_to_end(&mut data).is_ok() {
             all.push(data);
         }
     }
-    Ok(all)
 }
 
 fn fixtures() -> Vec<(String, Vec<u8>)> {

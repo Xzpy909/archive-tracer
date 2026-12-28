@@ -39,6 +39,16 @@ pub(crate) trait Cursor: Send {
     }
 }
 
+/// Decides what to do with an error in the list of entries. If the archive is only damaged, those
+/// before it are still of use. Then this returns the error, to tell it later.
+pub(crate) fn damage<T>(result: Result<()>, entries: &[T]) -> Result<Option<Error>> {
+    match result {
+        Ok(()) => Ok(None),
+        Err(e) if e.is_damage() && !entries.is_empty() => Ok(Some(e)),
+        Err(e) => Err(e),
+    }
+}
+
 /// Reads the data of an entry whose size is known, and checks its checksum at the end.
 pub(crate) struct Checked {
     left: u64,
@@ -123,8 +133,7 @@ impl<'a> Fields<'a> {
     }
 }
 
-/// Names that are not UTF-8 are mostly in an older encoding. Which one is not known, but this way
-/// different names stay different.
+/// Text that should be UTF-8. If it is not, different names stay different this way.
 pub(crate) fn text(bytes: &[u8]) -> String {
     match std::str::from_utf8(bytes) {
         Ok(s) => s.to_owned(),
