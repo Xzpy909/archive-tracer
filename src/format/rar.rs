@@ -1,12 +1,14 @@
 //! RAR archives, from version 3 on.
 
-use super::{Checked, Cursor, Fields, text};
+use super::{Checked, Cursor, DynRead, Fields, proves_little, text};
 use crate::checksum::{Expected, crc32};
 use crate::codec::rar::{Unpacker, Version};
 use crate::codec::window::Window;
+use crate::crypto::aes::Block;
+use crate::crypto::rar::{Crypt5, decrypt4};
 use crate::entry::{Entry, EntryKind, dos_time, unix_time, windows_time};
 use crate::error::{AFTER_ERROR, EARLY_END, Error, Result, corrupt, unsupported};
-use crate::source::{Budget, Limited, ListMemory, Section, Source, read_vec};
+use crate::source::{Budget, Limited, ListMemory, Source};
 use std::io::{self, Read};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -21,6 +23,21 @@ enum Method {
     Unknown(u32),
 }
 
+/// How a file is encrypted.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Crypt {
+    None,
+    /// As in RAR 3 and 4, with a salt.
+    V4(Option<[u8; 8]>),
+    /// As from RAR 5 on. The checksum of the data can need the key too.
+    V5 {
+        crypt: Crypt5,
+        iv: Block,
+        has_hidden_checksum: bool,
+    },
+    Unknown,
+}
+
 struct RarEntry {
     entry: Entry,
     /// Where the packed data is.
@@ -28,6 +45,7 @@ struct RarEntry {
     packed: u64,
     checksum: Option<Expected>,
     method: Method,
+    crypt: Crypt,
     dictionary: u64,
     /// Whether this needs the data of the files before it.
     is_solid: bool,
@@ -40,6 +58,25 @@ pub(crate) struct RarIndex(Vec<RarEntry>);
 impl RarIndex {
     pub(crate) fn entries(&self) -> impl Iterator<Item = &Entry> {
         self.0.iter().map(|e| &e.entry)
+    }
+
+    /// The encrypted file that a password can be tried on in the shortest time.
+    pub(crate) fn easiest_encrypted(&self) -> Option<usize> {
+        let entries = self.0.iter().enumerate();
+        entries
+            .filter(|(_, e)| {
+                !matches!(e.crypt, Crypt::None | Crypt::Unknown)
+                    && !matches!(e.method, Method::Unknown(_))
+                    && e.packed > 0
+                    && !e.is_split
+            })
+            .min_by_key(|(_, e)| {
+                let has_check = matches!(e.crypt, Crypt::V5 { crypt, .. } if crypt.has_check());
+                // Files that are solid need all those before them.
+                let size = e.entry.size.unwrap_or(e.packed);
+                (!has_check, proves_little(size), e.is_solid, e.packed)
+            })
+            .map(|(i, _)| i)
     }
 }
 
@@ -59,34 +96,129 @@ pub(crate) fn read_index(source: &Source, memory: &mut ListMemory) -> Result<Rar
     .map(RarIndex)
 }
 
-fn read_index4(source: &Source, memory: &mut ListMemory) -> Result<Vec<RarEntry>> {
-    let mut entries = Vec::new();
-    let mut pos = MAGIC4.len() as u64;
-    while pos < source.len {
-        let start = source.array::<7>(pos)?;
-        let mut f = Fields(&start);
-        let (crc, kind, flags, size) = (f.u16()?, f.u8()?, f.u16()?, f.u16()? as u64);
-        if size < 7 {
-            return corrupt("wrong RAR header");
+/// Reads the headers of an archive, which can be encrypted.
+struct Headers<'a> {
+    source: &'a Source,
+    pos: u64,
+    crypt: Crypt,
+    /// Whether errors can come from a wrong password.
+    is_unsure: bool,
+}
+
+impl Headers<'_> {
+    /// Everything from now on is encrypted.
+    fn encrypt(&mut self, crypt: Crypt) -> Result<()> {
+        self.crypt = crypt;
+        self.is_unsure = is_unsure(crypt, self.source)?;
+        Ok(())
+    }
+
+    /// Reads the next header, and goes to its end. `size` finds out the size of a header from its
+    /// first 7 bytes, or fewer at the end of the file, and `is_right` says whether it is one.
+    fn next(
+        &mut self,
+        size: impl FnOnce(&[u8]) -> Result<u64>,
+        is_right: impl FnOnce(&[u8]) -> bool,
+    ) -> Result<Vec<u8>> {
+        let result = self.read(size, is_right);
+        if !self.is_unsure {
+            return result;
         }
-        let header = read_vec(source.section(pos, size), size)?;
-        // A comment inside of the main header is not part of the checksum.
-        let has_comment = kind == 0x73 && flags & 2 != 0;
-        if !has_comment && crc32(0, &header[2..]) as u16 != crc {
+        if result.is_ok() {
+            // The checksum was right, so the password is.
+            self.source.secret()?.set_proven();
+            self.is_unsure = false;
+        }
+        result.map_err(Error::or_wrong_password)
+    }
+
+    fn read(
+        &mut self,
+        size: impl FnOnce(&[u8]) -> Result<u64>,
+        is_right: impl FnOnce(&[u8]) -> bool,
+    ) -> Result<Vec<u8>> {
+        let source = self.source;
+        let rest = |at| source.section(at, source.len);
+        // Each encrypted header has something in front of it that makes it different.
+        let (before, mut data): (_, DynRead) = match self.crypt {
+            Crypt::None | Crypt::Unknown => (0, Box::new(rest(self.pos))),
+            Crypt::V4(_) => {
+                let salt = source.array(self.pos)?;
+                let data = decrypt4(rest(self.pos + 8), source.secret()?, Some(salt));
+                (8, Box::new(data))
+            }
+            Crypt::V5 { crypt, .. } => {
+                let iv = source.array(self.pos)?;
+                let key = crypt.key(source.secret()?)?;
+                (16, Box::new(key.decrypt(rest(self.pos + 16), iv)))
+            }
+        };
+        let mut header = Vec::new();
+        data.by_ref().take(7).read_to_end(&mut header)?;
+        let size = size(&header)?;
+        let missing = size.saturating_sub(header.len() as u64);
+        data.take(missing).read_to_end(&mut header)?;
+        if (header.len() as u64) < size {
+            return Err(EARLY_END);
+        }
+        header.truncate(size as usize);
+        if !is_right(&header) {
             return corrupt("wrong checksum of a RAR header");
         }
-        let mut f = Fields(&header[7..]);
-        let data_start = pos + size;
+        let size = if before > 0 {
+            size.next_multiple_of(16)
+        } else {
+            size
+        };
+        self.pos += before + size;
+        Ok(header)
+    }
+
+    fn skip(&mut self, data: u64) -> Result<()> {
+        self.pos = self.pos.checked_add(data).ok_or(EARLY_END)?;
+        Ok(())
+    }
+}
+
+/// Whether errors in something that is encrypted in this way can come from a wrong password.
+fn is_unsure(crypt: Crypt, source: &Source) -> Result<bool> {
+    Ok(match crypt {
+        Crypt::None | Crypt::Unknown => false,
+        Crypt::V4(_) => !source.secret()?.is_proven(),
+        Crypt::V5 { crypt, .. } => !crypt.has_check() && !source.secret()?.is_proven(),
+    })
+}
+
+fn read_index4(source: &Source, memory: &mut ListMemory) -> Result<Vec<RarEntry>> {
+    let mut entries = Vec::new();
+    let mut headers = Headers {
+        source,
+        pos: MAGIC4.len() as u64,
+        crypt: Crypt::None,
+        is_unsure: false,
+    };
+    while headers.pos < source.len {
+        let size = |start: &[u8]| match Fields(start.get(5..).ok_or(EARLY_END)?).u16()? {
+            0..7 => corrupt("wrong RAR header"),
+            size => Ok(size as u64),
+        };
+        let header = headers.next(size, |h| {
+            // A comment inside of the main header is not part of the checksum.
+            let has_comment = h[2] == 0x73 && h[3] & 2 != 0;
+            has_comment || crc32(0, &h[2..]) as u16 == u16::from_le_bytes([h[0], h[1]])
+        })?;
+        let mut f = Fields(&header[2..]);
+        let (kind, flags, _) = (f.u8()?, f.u16()?, f.u16()?);
         let mut data_size = if flags & 0x8000 != 0 {
             f.clone().u32()? as u64
         } else {
             0
         };
         match kind {
-            0x73 if flags & 0x80 != 0 => return Err(Error::Encrypted),
+            0x73 if flags & 0x80 != 0 => headers.encrypt(Crypt::V4(None))?,
             // A file, or something else with the same header, such as a comment.
             0x74 | 0x7A => {
-                let e = entry4(&mut f, flags, data_start)?;
+                let e = entry4(&mut f, flags, headers.pos)?;
                 data_size = e.packed;
                 if kind == 0x74 {
                     spend(memory, &e)?;
@@ -96,7 +228,7 @@ fn read_index4(source: &Source, memory: &mut ListMemory) -> Result<Vec<RarEntry>
             0x7B => break,
             _ => {}
         }
-        pos = data_start.checked_add(data_size).ok_or(EARLY_END)?;
+        headers.skip(data_size)?;
     }
     Ok(entries)
 }
@@ -135,9 +267,11 @@ fn entry4(f: &mut Fields, flags: u16, start: u64) -> Result<RarEntry> {
     } else if attributes & 0x10 != 0 && system <= 2 {
         e.kind = EntryKind::Directory;
     }
-    if flags & 0x400 != 0 {
-        f.bytes(8)?;
-    }
+    let salt = if flags & 0x400 != 0 {
+        Some(f.array()?)
+    } else {
+        None
+    };
     e.modified = dos_time(time);
     if flags & 0x1000 != 0 {
         e.modified = more_exact_time(f)
@@ -156,6 +290,12 @@ fn entry4(f: &mut Fields, flags: u16, start: u64) -> Result<RarEntry> {
             (0x30, _) => Method::Stored,
             (_, 29 | 36) => Method::Packed(Version::V29),
             _ => Method::Unknown(version as u32),
+        },
+        crypt: match version {
+            _ if flags & 4 == 0 => Crypt::None,
+            29 | 36 => Crypt::V4(salt),
+            // Older versions had their own kinds of encryption.
+            _ => Crypt::Unknown,
         },
         // The largest one there is. Headers can say less, but this does not cost anything.
         dictionary: 1 << 22,
@@ -232,24 +372,25 @@ fn number(f: &mut Fields) -> Result<u64> {
 
 fn read_index5(source: &Source, memory: &mut ListMemory) -> Result<Vec<RarEntry>> {
     let mut entries = Vec::new();
-    let mut pos = MAGIC5.len() as u64;
-    while pos < source.len {
-        let mut start = [0; 7];
-        let n = start.len().min((source.len - pos) as usize);
-        source.section(pos, 7).read_exact(&mut start[..n])?;
-        let mut f = Fields(&start[..n]);
-        let crc = f.u32()?;
-        let size = number(&mut f)?;
-        if size == 0 || size > 1 << 21 {
-            return corrupt("wrong RAR header");
-        }
-        let size_len = (n - 4 - f.0.len()) as u64;
-        let all = size_len + size;
-        let header = read_vec(source.section(pos + 4, all), all)?;
-        if crc32(0, &header) != crc {
-            return corrupt("wrong checksum of a RAR header");
-        }
-        let mut f = Fields(&header[size_len as usize..]);
+    let mut headers = Headers {
+        source,
+        pos: MAGIC5.len() as u64,
+        crypt: Crypt::None,
+        is_unsure: false,
+    };
+    while headers.pos < source.len {
+        let size = |start: &[u8]| {
+            let mut f = Fields(start);
+            f.u32()?;
+            let size = number(&mut f)?;
+            if size == 0 || size > 1 << 21 {
+                return corrupt("wrong RAR header");
+            }
+            Ok((start.len() - f.0.len()) as u64 + size)
+        };
+        let header = headers.next(size, |h| crc32(0, &h[4..]).to_le_bytes() == h[..4])?;
+        let mut f = Fields(&header[4..]);
+        number(&mut f)?;
         let kind = number(&mut f)?;
         let flags = number(&mut f)?;
         let extra_size = if flags & 1 != 0 { number(&mut f)? } else { 0 };
@@ -259,20 +400,46 @@ fn read_index5(source: &Source, memory: &mut ListMemory) -> Result<Vec<RarEntry>
         };
         let extra = Fields(&f.0[own_size as usize..]);
         f.0 = &f.0[..own_size as usize];
-        let data_start = pos + 4 + all;
         match kind {
             2 => {
-                let e = entry5(f, extra, flags, data_start, data_size)?;
+                let e = entry5(f, extra, flags, headers.pos, data_size)?;
                 spend(memory, &e)?;
                 entries.push(e);
             }
-            4 => return Err(Error::Encrypted),
+            4 => {
+                let Some(crypt) = crypt5(&mut f, false)? else {
+                    return unsupported("this kind of RAR encryption");
+                };
+                headers.encrypt(crypt)?;
+            }
             5 => break,
             _ => {}
         }
-        pos = data_start.checked_add(data_size).ok_or(EARLY_END)?;
+        headers.skip(data_size)?;
     }
     Ok(entries)
+}
+
+/// Reads how a file or the headers are encrypted. Returns None for unknown kinds.
+fn crypt5(f: &mut Fields, has_iv: bool) -> Result<Option<Crypt>> {
+    let version = number(f)?;
+    let flags = number(f)?;
+    let power = f.u8()?;
+    if version != 0 || power > Crypt5::MAX_POWER {
+        return Ok(None);
+    }
+    let salt = f.array()?;
+    let iv = if has_iv { f.array()? } else { [0; 16] };
+    let check = if flags & 1 != 0 {
+        Some(f.array()?)
+    } else {
+        None
+    };
+    Ok(Some(Crypt::V5 {
+        crypt: Crypt5::new(power, salt, check),
+        iv,
+        has_hidden_checksum: has_iv && flags & 2 != 0,
+    }))
 }
 
 fn entry5(
@@ -316,11 +483,15 @@ fn entry5(
     e.size = if flags & 8 != 0 { None } else { Some(size) };
     e.packed_size = Some(packed);
 
+    let mut crypt = Crypt::None;
     while !extra.0.is_empty() {
         let size = number(&mut extra)?;
         let mut x = Fields(extra.bytes(usize::try_from(size).unwrap_or(usize::MAX))?);
         match number(&mut x)? {
-            1 => e.encrypted = true,
+            1 => {
+                e.encrypted = true;
+                crypt = crypt5(&mut x, true)?.unwrap_or(Crypt::Unknown);
+            }
             2 => {
                 if number(&mut x)? == 0 {
                     let hash = x.bytes(32)?.try_into().expect("32 bytes");
@@ -366,6 +537,7 @@ fn entry5(
             Some(v) => Method::Packed(v),
             None => Method::Unknown(50 + (compression & 63) as u32),
         },
+        crypt,
         dictionary,
         is_solid: compression & 0x40 != 0,
         is_split: header_flags & 0x18 != 0,
@@ -393,7 +565,7 @@ fn exact_time5(mut x: Fields) -> Result<Option<SystemTime>> {
 /// Where the data of the current file comes from.
 enum Data {
     Closed,
-    Stored(Limited<Section>, Checked),
+    Stored(Limited<DynRead>, Checked),
     /// Comes from the unpacker.
     Packed(Option<Checked>),
 }
@@ -404,7 +576,7 @@ pub(crate) struct RarCursor {
     next: usize,
     data: Data,
     /// The unpacker, and the number of the entry that it is at. That is None after an error.
-    unpacker: Option<(Unpacker<Section>, Option<usize>)>,
+    unpacker: Option<(Unpacker<DynRead>, Option<usize>)>,
     budget: Budget,
     max_memory: u64,
 }
@@ -425,6 +597,20 @@ impl RarCursor {
             budget,
             max_memory,
         }
+    }
+
+    /// The packed data of an entry, without its encryption.
+    fn input(&self, e: &RarEntry) -> Result<DynRead> {
+        let data = self.source.exact_section(e.start, e.packed)?;
+        Ok(match e.crypt {
+            Crypt::None => Box::new(data),
+            Crypt::V4(salt) => Box::new(decrypt4(data, self.source.secret()?, salt)),
+            Crypt::V5 { crypt, iv, .. } => {
+                let key = crypt.key(self.source.secret()?)?;
+                Box::new(key.decrypt(data, iv))
+            }
+            Crypt::Unknown => return unsupported("this kind of RAR encryption"),
+        })
     }
 
     /// Makes the unpacker ready for an entry, after going through all others that this needs.
@@ -457,16 +643,13 @@ impl RarCursor {
         }
         while let Some(i) = todo.pop() {
             let e = &entries[i];
-            if e.entry.encrypted {
-                return Err(Error::Encrypted);
-            }
             if e.is_split {
                 return unsupported("RAR archives in several files");
             }
             let Method::Packed(version) = e.method else {
                 return corrupt("wrong method of a RAR entry");
             };
-            let input = self.source.exact_section(e.start, e.packed)?;
+            let input = self.input(e)?;
             let (u, number) = match &mut self.unpacker {
                 Some(u) => u,
                 u => {
@@ -476,7 +659,7 @@ impl RarCursor {
                         .take_while(|e| e.is_solid || e.entry.size == Some(0));
                     let size = solid.map(|e| e.dictionary).fold(e.dictionary, u64::max);
                     let window = Window::new(size, self.max_memory)?;
-                    u.insert((Unpacker::new(input.clone(), version, window), None))
+                    u.insert((Unpacker::new(Box::new(io::empty()), version, window), None))
                 }
             };
             *number = None;
@@ -492,29 +675,41 @@ impl RarCursor {
     fn open(&mut self, number: usize) -> Result<()> {
         let index = self.index.clone();
         let e = &index.0[number];
-        if e.entry.encrypted {
-            return Err(Error::Encrypted);
-        }
         if e.is_split {
             return unsupported("RAR archives in several files");
         }
-        let checked = e.entry.size.map(|size| Checked::new(size, e.checksum));
+        let key = match e.crypt {
+            Crypt::V5 {
+                crypt,
+                has_hidden_checksum: true,
+                ..
+            } if e.packed > 0 => Some(crypt.key(self.source.secret()?)?.for_checksum),
+            _ => None,
+        };
+        let checked = |size| Checked::with_key(size, e.checksum, key);
         self.data = match e.method {
             _ if e.packed == 0 => {
-                let nothing = self.source.section(0, 0);
+                let nothing: DynRead = Box::new(io::empty());
                 Data::Stored(
                     self.budget.limit(nothing),
                     Checked::new(e.entry.size.unwrap_or(0), None),
                 )
             }
             Method::Stored => {
-                let data = self.source.exact_section(e.start, e.packed)?;
-                let checked = checked.unwrap_or_else(|| Checked::new(e.packed, e.checksum));
+                let data = self.input(e)?;
+                let checked = checked(e.entry.size.unwrap_or(e.packed));
                 Data::Stored(self.budget.limit(data), checked)
             }
             Method::Packed(_) => {
-                self.unpack(number)?;
-                Data::Packed(checked)
+                let is_unsure = is_unsure(e.crypt, &self.source)?;
+                self.unpack(number).map_err(|err| {
+                    if is_unsure {
+                        err.or_wrong_password_at_start()
+                    } else {
+                        err
+                    }
+                })?;
+                Data::Packed(e.entry.size.map(checked))
             }
             Method::Unknown(v) => {
                 return unsupported(format!("version {}.{} of RAR compression", v / 10, v % 10));
@@ -523,16 +718,27 @@ impl RarCursor {
         Ok(())
     }
 
-    fn read_data(&mut self, out: &mut [u8]) -> Result<usize> {
+    /// Whether errors in the data of the current entry can come from a wrong password.
+    fn is_unsure(&self) -> Result<bool> {
+        let entry = self.next.checked_sub(1).and_then(|i| self.index.0.get(i));
+        entry.map_or(Ok(false), |e| is_unsure(e.crypt, &self.source))
+    }
+
+    /// Opens the data of the current entry. Returns whether there is any.
+    fn open_current(&mut self) -> Result<bool> {
         let Some(number) = self.next.checked_sub(1).filter(|i| *i < self.index.0.len()) else {
-            return Ok(0);
+            return Ok(false);
         };
         if self.index.0[number].entry.link_target.is_some() {
-            return Ok(0);
+            return Ok(false);
         }
         if let Data::Closed = self.data {
             self.open(number)?;
         }
+        Ok(true)
+    }
+
+    fn read_data(&mut self, out: &mut [u8]) -> Result<usize> {
         match &mut self.data {
             Data::Closed => Ok(0),
             Data::Stored(data, checked) => Ok(checked.read(data, out)?),
@@ -558,7 +764,7 @@ impl RarCursor {
 }
 
 struct Unpacked<'a> {
-    unpacker: &'a mut Unpacker<Section>,
+    unpacker: &'a mut Unpacker<DynRead>,
     budget: &'a Budget,
 }
 
@@ -571,7 +777,7 @@ impl Read for Unpacked<'_> {
 }
 
 /// Unpacks the rest of a file.
-fn drain(unpacker: &mut Unpacker<Section>, budget: &Budget) -> Result<()> {
+fn drain(unpacker: &mut Unpacker<DynRead>, budget: &Budget) -> Result<()> {
     io::copy(&mut Unpacked { unpacker, budget }, &mut io::sink())?;
     Ok(())
 }
@@ -590,6 +796,18 @@ impl Cursor for RarCursor {
     }
 
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        Ok(self.read_data(out)?)
+        if !self.open_current()? {
+            return Ok(0);
+        }
+        match self.read_data(out) {
+            // Without a password, this does not get here.
+            Err(e) if self.is_unsure().unwrap_or(false) => Err(e.or_wrong_password().into()),
+            result => Ok(result?),
+        }
+    }
+
+    fn open_encrypted(&mut self) -> Result<bool> {
+        self.open_current()?;
+        Ok(!self.is_unsure()?)
     }
 }

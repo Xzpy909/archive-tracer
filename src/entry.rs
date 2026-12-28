@@ -44,7 +44,7 @@ pub struct Entry {
     /// Where a link points to, or which file is copied, if the archive has this apart from the data. Otherwise the data of
     /// the link is the target.
     pub link_target: Option<String>,
-    /// Whether the data is encrypted, and cannot be read.
+    /// Whether the data is encrypted, and needs a password.
     pub encrypted: bool,
 }
 

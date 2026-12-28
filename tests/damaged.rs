@@ -3,15 +3,19 @@
 
 mod common;
 
-use archive_tracer::{Archive, Limits};
+use archive_tracer::{Archive, Limits, OpenOptions};
 use common::Random;
 use std::io::{Cursor, Read};
 
-fn read_all(file: Vec<u8>) -> archive_tracer::Result<Vec<Vec<u8>>> {
+fn read_all(name: &str, file: Vec<u8>) -> archive_tracer::Result<Vec<Vec<u8>>> {
     let mut limits = Limits::default();
     limits.max_size = Some(1 << 22);
     limits.max_memory = 1 << 26;
-    let mut archive = Archive::from_reader(Cursor::new(file), limits)?;
+    let mut archive = Archive::from_reader(
+        Cursor::new(file),
+        OpenOptions::from(limits).password(common::password(name)),
+    )?;
+    let _ = archive.check_password();
     let _ = archive.entries();
     let mut walk = archive.walk()?;
     let mut all = Vec::new();
@@ -81,8 +85,14 @@ fn repair_checksums(name: &str, file: &mut [u8]) {
     }
 }
 
-fn rounds() -> usize {
-    std::env::var("ROUNDS").map_or(60, |r| r.parse().unwrap())
+fn rounds(name: &str) -> usize {
+    let rounds = std::env::var("ROUNDS").map_or(60, |r| r.parse().unwrap());
+    // To make a key from a password takes long.
+    if name.contains("encrypted") && !name.ends_with(".zip") {
+        rounds / 6
+    } else {
+        rounds
+    }
 }
 
 #[test]
@@ -90,9 +100,9 @@ fn changed_bytes() {
     std::thread::scope(|s| {
         for (name, original) in fixtures() {
             s.spawn(move || {
-                let expected = read_all(original.clone()).unwrap();
-                let mut r = Random((original.len() + rounds()) as u64);
-                for _ in 0..rounds() {
+                let expected = read_all(&name, original.clone()).unwrap();
+                let mut r = Random((original.len() + rounds(&name)) as u64);
+                for _ in 0..rounds(&name) {
                     let mut file = original.clone();
                     for _ in 0..1 + r.below(4) {
                         // Headers are often at the start or at the end.
@@ -111,15 +121,15 @@ fn changed_bytes() {
                     if r.below(4) > 0 {
                         repair_checksums(&name, &mut file);
                     }
-                    let _ = read_all(file);
+                    let _ = read_all(&name, file);
                 }
                 // A single wrong bit in the data must not go unnoticed. tar has no checksum.
                 if !name.ends_with(".tar") {
-                    for _ in 0..rounds() / 4 {
+                    for _ in 0..rounds(&name) / 4 {
                         let mut file = original.clone();
                         let at = file.len() / 4 + r.below(file.len() / 2);
                         file[at] ^= 1 << r.below(8);
-                        for data in read_all(file).unwrap_or_default() {
+                        for data in read_all(&name, file).unwrap_or_default() {
                             assert!(
                                 expected.contains(&data),
                                 "{name}: wrong data after a change at {at}"
@@ -138,10 +148,10 @@ fn cut_off() {
         for (name, original) in fixtures() {
             s.spawn(move || {
                 let mut r = Random(1);
-                let expected = read_all(original.clone()).unwrap();
-                for _ in 0..rounds() / 2 {
+                let expected = read_all(&name, original.clone()).unwrap();
+                for _ in 0..rounds(&name) / 2 {
                     let file = original[..r.below(original.len())].to_vec();
-                    for data in read_all(file).unwrap_or_default() {
+                    for data in read_all(&name, file).unwrap_or_default() {
                         assert!(expected.contains(&data), "{name}");
                     }
                 }

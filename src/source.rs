@@ -1,5 +1,6 @@
 //! Access to the file with the archive, and the limits for what comes out of it.
 
+use crate::crypto::Secret;
 use crate::error::{AFTER_ERROR, Error, Result};
 use extract_tracer::Stop;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -135,6 +136,7 @@ pub(crate) struct Source {
     pub(crate) len: u64,
     /// Makes all reading fail.
     pub(crate) stop: Option<Stop>,
+    pub(crate) secret: Option<Arc<Secret>>,
 }
 
 impl Source {
@@ -144,7 +146,13 @@ impl Source {
             file: Arc::new(Mutex::new(file)),
             len,
             stop: None,
+            secret: None,
         })
+    }
+
+    /// The password, for something that needs it.
+    pub(crate) fn secret(&self) -> Result<&Secret> {
+        self.secret.as_deref().ok_or(Error::Encrypted)
     }
 
     /// Reads from `start` on, but no more than `len` bytes.

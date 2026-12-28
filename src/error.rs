@@ -17,12 +17,40 @@ pub enum Error {
     Checksum,
     /// The archive uses a feature that this library does not have.
     Unsupported(String),
-    /// The data is encrypted, which this library cannot read.
+    /// The data, or the list of entries, is encrypted, and there is no password. See
+    /// [`OpenOptions::password`](crate::OpenOptions::password) and
+    /// [`Archive::set_password`](crate::Archive::set_password).
     Encrypted,
+    /// The password is wrong.
+    WrongPassword,
+    /// The password is wrong, or the data is damaged. Some formats do not make it possible to find
+    /// out which of the two it is: see [`Archive::check_password`](crate::Archive::check_password).
+    WrongPasswordOrDamaged,
     /// Unpacking would exceed one of the [`Limits`](crate::Limits).
     LimitExceeded(&'static str),
     /// The caller asked for something impossible, such as an entry with an invalid name.
     InvalidInput(String),
+}
+
+impl Error {
+    /// For an error in data that was decrypted with a password that may be wrong.
+    pub(crate) fn or_wrong_password(self) -> Self {
+        match self {
+            Error::Corrupt(_) | Error::Checksum | Error::Unsupported(_) => {
+                Error::WrongPasswordOrDamaged
+            }
+            e => e,
+        }
+    }
+
+    /// Like `or_wrong_password`, for errors before any data was unpacked. If something is not
+    /// supported, that has nothing to do with the password then.
+    pub(crate) fn or_wrong_password_at_start(self) -> Self {
+        match self {
+            Error::Unsupported(_) => self,
+            e => e.or_wrong_password(),
+        }
+    }
 }
 
 impl fmt::Display for Error {
@@ -33,7 +61,11 @@ impl fmt::Display for Error {
             Error::Corrupt(what) => write!(f, "the archive is damaged: {what}"),
             Error::Checksum => f.write_str("the archive is damaged: wrong checksum"),
             Error::Unsupported(what) => write!(f, "not supported: {what}"),
-            Error::Encrypted => f.write_str("the data is encrypted"),
+            Error::Encrypted => f.write_str("the data is encrypted, and needs a password"),
+            Error::WrongPassword => f.write_str("wrong password"),
+            Error::WrongPasswordOrDamaged => {
+                f.write_str("wrong password, or the archive is damaged")
+            }
             Error::LimitExceeded(what) => write!(f, "limit exceeded: {what}"),
             Error::InvalidInput(what) => f.write_str(what),
         }

@@ -10,6 +10,21 @@ pub fn data(name: &str) -> PathBuf {
         .join(name)
 }
 
+/// The password for the archives in `tests/data` that need one. The others ignore it.
+pub fn password(name: &str) -> &'static str {
+    match name {
+        // Long passwords are special in RAR 4.
+        "rar4-encrypted-list.rar" => "Calypso-0123456789-Calypso-0123456789-Calypso",
+        _ => "Moonforge7",
+    }
+}
+
+/// Opens an archive in `tests/data`, with its password.
+pub fn open(name: &str) -> archive_tracer::Archive {
+    let options = archive_tracer::OpenOptions::default().password(password(name));
+    archive_tracer::Archive::open_with(data(name), options).unwrap()
+}
+
 /// Random numbers that are the same every time.
 pub struct Random(pub u64);
 

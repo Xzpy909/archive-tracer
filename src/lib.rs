@@ -27,6 +27,37 @@
 //! # }
 //! ```
 //!
+//! # Passwords
+//!
+//! An archive can need a password at two places. If its list of entries is encrypted, it cannot be
+//! opened without one, and gives [`Error::Encrypted`]. Otherwise it opens, and
+//! [`Entry::encrypted`] says which entries need one.
+//!
+//! ```no_run
+//! use archive_tracer::{Archive, Error, OpenOptions};
+//!
+//! # fn main() -> archive_tracer::Result<()> {
+//! # fn ask() -> String { String::new() }
+//! let mut archive = match Archive::open("album.rar") {
+//!     Err(Error::Encrypted) => {
+//!         Archive::open_with("album.rar", OpenOptions::default().password(ask()))?
+//!     }
+//!     other => other?,
+//! };
+//! loop {
+//!     match archive.check_password() {
+//!         Err(Error::Encrypted | Error::WrongPassword | Error::WrongPasswordOrDamaged) => {
+//!             archive.set_password(ask());
+//!         }
+//!         other => break other?,
+//!     }
+//! }
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! [`Archive::check_password`] says what can be known about a password in each format.
+//!
 //! Archives can come from strangers, so no part of them is trusted: damaged ones give an
 //! [`Error`], and [`Limits`] protect against small archives that unpack to enormous files.
 
@@ -35,6 +66,7 @@
 mod archive;
 mod checksum;
 mod codec;
+mod crypto;
 mod entry;
 mod error;
 mod extract;
@@ -42,8 +74,9 @@ mod format;
 mod source;
 mod zip_writer;
 
-pub use archive::{Archive, Format, Walk};
+pub use archive::{Archive, Format, OpenOptions, Walk};
 pub use codec::deflate::Profile;
+pub use crypto::Password;
 pub use entry::{Entry, EntryKind};
 pub use error::{Error, Result};
 pub use extract::ExtractReport;

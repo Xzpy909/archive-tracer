@@ -1,4 +1,5 @@
 use crate::codec::xz::{self, Xz};
+use crate::crypto::{Password, Secret};
 use crate::entry::{Entry, EntryKind, unix_time};
 use crate::error::{Error, Result};
 use crate::format::gzip::Gzip;
@@ -37,6 +38,39 @@ pub enum Format {
     Rar,
 }
 
+/// How to open an archive. [`Limits`] can be used in place of this.
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+pub struct OpenOptions {
+    /// Limits for unpacking.
+    pub limits: Limits,
+    /// The password, if one is known. It does no harm if the archive does not need it.
+    pub password: Option<Password>,
+}
+
+impl OpenOptions {
+    /// Sets [`limits`](Self::limits).
+    pub fn limits(mut self, limits: Limits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Sets [`password`](Self::password).
+    pub fn password(mut self, password: impl Into<Password>) -> Self {
+        self.password = Some(password.into());
+        self
+    }
+}
+
+impl From<Limits> for OpenOptions {
+    fn from(limits: Limits) -> Self {
+        OpenOptions::default().limits(limits)
+    }
+}
+
+/// How much `check_password` unpacks at most.
+const MAX_TRIAL: u64 = 1 << 24;
+
 /// What was read of the archive when it was opened.
 #[derive(Clone)]
 enum Index {
@@ -71,10 +105,14 @@ impl Archive {
         Self::open_with(path, Limits::default())
     }
 
-    /// Opens an archive in a file, with other limits than the default ones.
-    pub fn open_with(path: impl AsRef<Path>, limits: Limits) -> Result<Self> {
+    /// Opens an archive in a file with a password, or with other limits than the default ones.
+    ///
+    /// The password is only needed here if the list of entries is encrypted. If it is not, this
+    /// does not say whether the password is right, but [`check_password`](Self::check_password)
+    /// does.
+    pub fn open_with(path: impl AsRef<Path>, options: impl Into<OpenOptions>) -> Result<Self> {
         let path = path.as_ref();
-        let mut archive = Self::from_reader(File::open(path)?, limits)?;
+        let mut archive = Self::from_reader(File::open(path)?, options)?;
         // `Whiplash.txt.gz` contains `Whiplash.txt`.
         let is_packed = path
             .extension()
@@ -92,8 +130,13 @@ impl Archive {
 
     /// Opens an archive from anything that can be read, such as an [`io::Cursor`]. The archive
     /// must start at the start of the reader, wherever its position is.
-    pub fn from_reader(reader: impl Read + Seek + Send + 'static, limits: Limits) -> Result<Self> {
-        let source = Source::new(Box::new(reader))?;
+    pub fn from_reader(
+        reader: impl Read + Seek + Send + 'static,
+        options: impl Into<OpenOptions>,
+    ) -> Result<Self> {
+        let OpenOptions { limits, password } = options.into();
+        let mut source = Source::new(Box::new(reader))?;
+        source.secret = password.map(|p| Arc::new(Secret::new(p)));
         let mut start = Vec::new();
         source.section(0, 1024).read_to_end(&mut start)?;
         let mut index = Index::None;
@@ -153,6 +196,63 @@ impl Archive {
     /// The kind of this archive.
     pub fn format(&self) -> Format {
         self.format
+    }
+
+    /// Sets the password for everything that is read from now on.
+    ///
+    /// This does not look at the archive, so a wrong password only turns out when
+    /// [`check_password`](Self::check_password) is called, or data is read.
+    pub fn set_password(&mut self, password: impl Into<Password>) {
+        self.source.secret = Some(Arc::new(Secret::new(password.into())));
+    }
+
+    /// Tries the password on the entry where that takes the least time.
+    ///
+    /// The result is `Ok` if nothing is encrypted, or if the password seems to be right. Otherwise
+    /// it is [`Error::Encrypted`] without a password, and one of these with a wrong one:
+    ///
+    /// | Format | Error for a wrong password |
+    /// |---|---|
+    /// | RAR 5 and later | [`Error::WrongPassword`] |
+    /// | ZIP with AES | [`Error::WrongPassword`]. One in 65,536 wrong ones is not noticed, and gives [`Error::Checksum`] or [`Error::Corrupt`]. |
+    /// | ZIP with the old encryption | [`Error::WrongPassword`], but [`Error::WrongPasswordOrDamaged`] for one in 256. |
+    /// | 7z, RAR 3 and 4 | [`Error::WrongPasswordOrDamaged`], as these formats have nothing to tell the two apart. |
+    ///
+    /// Reading data and opening an archive give the same errors. Where the format makes it
+    /// possible to know that the password is right, damaged data gives [`Error::Checksum`] or
+    /// [`Error::Corrupt`] as without encryption.
+    ///
+    /// For the last two rows, this has to unpack the entry, up to 16 MiB of it. If a larger one has
+    /// an error only after that, it is not noticed here. In a ZIP or RAR archive, each file can
+    /// have another password, and this only looks at one of them. Errors that have nothing to do
+    /// with the password are not reported here, unless reading the file fails.
+    pub fn check_password(&self) -> Result<()> {
+        let entry = match &self.index {
+            Index::Zip(i) => zip::easiest_encrypted(i),
+            Index::SevenZ(i) => i.easiest_encrypted(),
+            Index::Rar(i) => i.easiest_encrypted(),
+            Index::None => None,
+        };
+        let Some(entry) = entry else {
+            return Ok(());
+        };
+        let mut walk = self.read_entry(entry)?;
+        let result = match walk.cursor.open_encrypted() {
+            Ok(true) => Ok(()),
+            Ok(false) => io::copy(&mut walk.take(MAX_TRIAL), &mut io::sink())
+                .map(drop)
+                .map_err(Error::from),
+            Err(e) => Err(e),
+        };
+        match result {
+            Err(
+                e @ (Error::Io(_)
+                | Error::Encrypted
+                | Error::WrongPassword
+                | Error::WrongPasswordOrDamaged),
+            ) => Err(e),
+            _ => Ok(()),
+        }
     }
 
     /// All entries, in the order that they have in the archive.

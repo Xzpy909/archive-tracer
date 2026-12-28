@@ -38,12 +38,31 @@ zip.finish()?;
 | 7z | yes | no |
 | RAR, from version 3 on | yes | no |
  
-Encrypted archives and those that are split into several files cannot be read yet.
- 
+Archives that are split into several files cannot be read yet.
+
 They are in one library because they share a lot: ZIP and gzip both use DEFLATE, and xz and 7z both
 use LZMA2. RAR files can only be read, because the license of the official RAR source code does not
 allow using it to make a RAR compressor.
  
+## Passwords
+
+ZIP, 7z and RAR archives with a password can be read, also when the list of files is encrypted. New
+archives cannot get a password.
+
+```rust
+let options = OpenOptions::default().password("Moonforge");
+let archive = Archive::open_with("album.7z", options)?;
+archive.check_password()?;
+```
+
+`Error::Encrypted` means that a password is needed, and `Error::WrongPassword` that it is wrong. In 7z,
+RAR 3 and 4, and sometimes in old ZIP archives, nobody can tell a wrong password from damaged data. There
+the error is `Error::WrongPasswordOrDamaged`.
+
+The code for this is part of the library, like everything else. It only decrypts, so it does not
+have to make keys or random numbers, and tests compare it with published values and with archives of
+other programs. For writing encrypted archives, a library that experts have checked would be better.
+
 ## What it does
  
 - List the contents of an archive, and unpack single files without unpacking everything, as far as

@@ -1,5 +1,7 @@
 //! The checksums that archives contain.
 
+use crate::crypto::rar::hidden_checksum;
+
 const fn crc32_tables() -> [[u32; 256]; 16] {
     let mut t = [[0u32; 256]; 16];
     let mut i = 0;
@@ -125,6 +127,11 @@ fn crc32_clmul(crc: u32, data: &[u8]) -> u32 {
     _mm_extract_epi32(_mm_xor_si128(v, q), 1) as u32
 }
 
+/// Adds a single byte. Unlike in `crc32`, `crc` and the result are inverted.
+pub(crate) fn crc32_byte(crc: u32, b: u8) -> u32 {
+    (crc >> 8) ^ CRC32[0][(crc as u8 ^ b) as usize]
+}
+
 fn crc32_table(crc: u32, data: &[u8]) -> u32 {
     let mut c = !crc;
     let (blocks, rest) = data.as_chunks::<16>();
@@ -217,7 +224,92 @@ const IV: [u32; 8] = [
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
 ];
 
-/// SHA-256, which xz can use.
+/// SHA-1, which old kinds of encryption use.
+#[derive(Clone)]
+pub(crate) struct Sha1 {
+    h: [u32; 5],
+    blocks: Blocks,
+}
+
+impl Sha1 {
+    pub(crate) fn new() -> Self {
+        Sha1 {
+            h: [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0],
+            blocks: Blocks::new(),
+        }
+    }
+
+    pub(crate) fn update(&mut self, data: &[u8]) {
+        let h = &mut self.h;
+        self.blocks.push(data, false, |b, _| {
+            Self::compress(h, b);
+        });
+    }
+
+    /// Like `update`, but leaves something else in those blocks of `data` that did not have to be
+    /// joined with earlier data. Old versions of RAR depend on it.
+    pub(crate) fn update_and_spoil(&mut self, data: &mut [u8]) {
+        let first = data.len().min(64 - self.blocks.len);
+        let (first, rest) = data.split_at_mut(first);
+        self.update(first);
+        let (blocks, rest) = rest.as_chunks_mut::<64>();
+        for b in blocks {
+            let w = Self::compress(&mut self.h, b);
+            for (b, w) in b.as_chunks_mut().0.iter_mut().zip(w) {
+                *b = w.to_le_bytes();
+            }
+            self.blocks.total += 64;
+        }
+        self.update(rest);
+    }
+
+    pub(crate) fn finish(mut self) -> [u8; 20] {
+        let bits = self.blocks.total.wrapping_mul(8);
+        self.update(&[0x80]);
+        let zeros = (120 - self.blocks.len) % 64;
+        self.update(&[0; 64][..zeros]);
+        self.update(&bits.to_be_bytes());
+        let mut out = [0; 20];
+        for (o, h) in out.as_chunks_mut().0.iter_mut().zip(self.h) {
+            *o = h.to_be_bytes();
+        }
+        out
+    }
+
+    /// Returns the last 16 words that were made from the block.
+    fn compress(h: &mut [u32; 5], block: &[u8; 64]) -> [u32; 16] {
+        let mut w = [0u32; 16];
+        for (w, b) in w.iter_mut().zip(block.as_chunks().0) {
+            *w = u32::from_be_bytes(*b);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = *h;
+        for i in 0..80 {
+            if i >= 16 {
+                let x = w[(i + 13) % 16] ^ w[(i + 8) % 16] ^ w[(i + 2) % 16] ^ w[i % 16];
+                w[i % 16] = x.rotate_left(1);
+            }
+            let (f, k) = match i / 20 {
+                0 => (d ^ (b & (c ^ d)), 0x5A827999),
+                1 => (b ^ c ^ d, 0x6ED9EBA1),
+                2 => ((b & c) | (d & (b | c)), 0x8F1BBCDC),
+                _ => (b ^ c ^ d, 0xCA62C1D6u32),
+            };
+            let next = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(w[i % 16]);
+            (a, b, c, d, e) = (next, a, b.rotate_left(30), c, d);
+        }
+        for (h, v) in h.iter_mut().zip([a, b, c, d, e]) {
+            *h = h.wrapping_add(v);
+        }
+        w
+    }
+}
+
+/// SHA-256, which xz and several kinds of encryption use.
 #[derive(Clone)]
 pub(crate) struct Sha256 {
     h: [u32; 8],
@@ -240,9 +332,8 @@ impl Sha256 {
     pub(crate) fn finish(mut self) -> [u8; 32] {
         let bits = self.blocks.total.wrapping_mul(8);
         self.update(&[0x80]);
-        while self.blocks.len != 56 {
-            self.update(&[0]);
-        }
+        let zeros = (120 - self.blocks.len) % 64;
+        self.update(&[0; 64][..zeros]);
         self.update(&bits.to_be_bytes());
         let mut out = [0; 32];
         for (o, h) in out.as_chunks_mut::<4>().0.iter_mut().zip(self.h) {
@@ -423,35 +514,51 @@ pub(crate) enum Expected {
 }
 
 /// Calculates the checksum that is expected.
-pub(crate) enum Verifier {
+pub(crate) struct Verifier {
+    state: State,
+    expected: Option<Expected>,
+    /// RAR can change the checksum with a key, so that it says nothing about the data.
+    key: Option<[u8; 32]>,
+}
+
+enum State {
     None,
-    Crc32(u32, u32),
-    Blake2sp(Box<Blake2sp>, [u8; 32]),
+    Crc32(u32),
+    Blake2sp(Box<Blake2sp>),
 }
 
 impl Verifier {
-    pub(crate) fn new(expected: Option<Expected>) -> Self {
-        match expected {
-            None => Verifier::None,
-            Some(Expected::Crc32(c)) => Verifier::Crc32(0, c),
-            Some(Expected::Blake2sp(h)) => Verifier::Blake2sp(Box::new(Blake2sp::new()), h),
+    pub(crate) fn new(expected: Option<Expected>, key: Option<[u8; 32]>) -> Self {
+        Verifier {
+            state: match expected {
+                None => State::None,
+                Some(Expected::Crc32(_)) => State::Crc32(0),
+                Some(Expected::Blake2sp(_)) => State::Blake2sp(Box::new(Blake2sp::new())),
+            },
+            expected,
+            key,
         }
     }
 
     pub(crate) fn update(&mut self, data: &[u8]) {
-        match self {
-            Verifier::None => {}
-            Verifier::Crc32(c, _) => *c = crc32(*c, data),
-            Verifier::Blake2sp(b, _) => b.update(data),
+        match &mut self.state {
+            State::None => {}
+            State::Crc32(c) => *c = crc32(*c, data),
+            State::Blake2sp(b) => b.update(data),
         }
     }
 
     pub(crate) fn is_right(&self) -> bool {
-        match self {
-            Verifier::None => true,
-            Verifier::Crc32(c, expected) => c == expected,
-            Verifier::Blake2sp(b, expected) => b.as_ref().clone().finish() == *expected,
-        }
+        let found = match &self.state {
+            State::None => return true,
+            State::Crc32(c) => Expected::Crc32(*c),
+            State::Blake2sp(b) => Expected::Blake2sp(b.as_ref().clone().finish()),
+        };
+        let found = match &self.key {
+            Some(key) => hidden_checksum(key, found),
+            None => found,
+        };
+        Some(found) == self.expected
     }
 }
 
@@ -487,6 +594,13 @@ mod tests {
             sha(&[b"abc"]),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+        let sha1 = |parts: &[&[u8]]| {
+            let mut s = Sha1::new();
+            parts.iter().for_each(|p| s.update(p));
+            hex(&s.finish())
+        };
+        assert_eq!(sha1(&[b"abc"]), "a9993e364706816aba3e25717850c26c9cd0d89d");
+        assert_eq!(sha1(&[&long[..63], &long[63..]]), sha1(&[&long]));
         assert_eq!(sha(&[&long[..63], &long[63..]]), sha(&[&long]));
         assert_eq!(
             hex(&Blake2sp::new().finish()),

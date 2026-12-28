@@ -3,6 +3,17 @@
 As long as the version starts with 0, a change of the second number means that programs that use the
 library may have to be adapted. A change of the last number does not.
 
+## 0.3.0
+
+- Reads archives with a password: ZIP with the old encryption and with AES, 7z, and RAR, also when
+  the list of entries is encrypted. `OpenOptions::password` and `Archive::set_password` set it, and
+  `Archive::check_password` tries it.
+- `Error::WrongPassword` and `Error::WrongPasswordOrDamaged` are new. The second one is for formats
+  where nobody can know which of the two it is.
+- Changed: `Error::Encrypted` now means that a password is needed, and that there is none.
+- Changed: `Archive::open_with` and `Archive::from_reader` take `OpenOptions` or, as before, `Limits`.
+  `Default::default()` has to say which of them it means.
+
 ## 0.2.0
 
 - `VERSION` has the version of the library, so that programs can show it.

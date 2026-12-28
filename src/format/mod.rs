@@ -31,6 +31,12 @@ pub(crate) trait Cursor: Send {
         }
         self.next()
     }
+
+    /// Makes the data of the current entry ready, and returns whether it is certain that the
+    /// password is right. If it is not, reading the data can show that it is wrong.
+    fn open_encrypted(&mut self) -> Result<bool> {
+        Ok(true)
+    }
 }
 
 /// Reads the data of an entry whose size is known, and checks its checksum at the end.
@@ -43,7 +49,15 @@ impl Checked {
     pub(crate) fn new(size: u64, expected: Option<Expected>) -> Self {
         Checked {
             left: size,
-            verifier: Verifier::new(expected),
+            verifier: Verifier::new(expected, None),
+        }
+    }
+
+    /// With a key for the checksum, if there is one.
+    pub(crate) fn with_key(size: u64, expected: Option<Expected>, key: Option<[u8; 32]>) -> Self {
+        Checked {
+            left: size,
+            verifier: Verifier::new(expected, key),
         }
     }
 
@@ -68,6 +82,12 @@ impl Checked {
     }
 }
 
+/// Whether a file is so small that a wrong password could give the right data by accident. In an
+/// empty one, the checksum is even right with any password.
+pub(crate) fn proves_little(size: u64) -> bool {
+    size < 8
+}
+
 /// Reads fields of a header from memory.
 #[derive(Clone)]
 pub(crate) struct Fields<'a>(pub(crate) &'a [u8]);
@@ -82,7 +102,7 @@ impl<'a> Fields<'a> {
         Ok(now)
     }
 
-    fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
+    pub(crate) fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
         Ok(self.bytes(N)?.try_into().expect("the slice has this size"))
     }
 
