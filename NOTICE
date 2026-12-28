@@ -1,0 +1,25 @@
+archive-tracer
+Copyright 2026 xzpy
+https://github.com/Xzpy909/archive-tracer
+
+A Rust library that reads common archive formats and writes ZIP. The code for the formats was written
+for this project, and no source code of other archivers is included.
+
+
+Libraries
+
+- extract-tracer, which writes the files when unpacking
+  https://github.com/Xzpy909/extract-tracer
+
+
+Archives for the tests
+
+The archives in tests/data contain only files that were made for the tests of this project. They were
+packed with these programs, which are not included:
+
+- Info-ZIP 3.0
+- GNU tar 1.35
+- gzip
+- XZ Utils
+- 7-Zip 23.01
+- RAR 6.23

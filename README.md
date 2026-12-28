@@ -81,3 +81,7 @@ only other use is to get memory in a way that cannot end the program when there 
   which is not part of this library.
 - Tracer Zip, a file manager for archives, is planned as a separate project. It will use both
   libraries.
+
+## Credits
+
+[NOTICE](NOTICE) has the copyright, and the other projects that this one uses.
