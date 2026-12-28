@@ -28,6 +28,9 @@ library may have to be adapted. A change of the last number does not.
 - What was unpacked before damaged data is not lost any more. This is up to 256 KiB, which could be
   several files in a `.tar.gz`.
 - Something else behind the data of a gzip or xz file is ignored.
+- Reads `.bz2`, `.tar.bz2`, `.zst` and `.tar.zst`, and Zstandard inside of ZIP and 7z archives.
+  `Format::Bzip2`, `Format::TarBz2`, `Format::Zstd` and `Format::TarZst` are new.
+- Reads 7z and RAR archives inside of programs that unpack them, as it did with ZIP archives.
 - Changed: `Error::Encrypted` now means that a password is needed, and that there is none.
 - Changed: `Archive::open_with` and `Archive::from_reader` take `OpenOptions` or, as before, `Limits`.
   `Default::default()` has to say which of them it means.

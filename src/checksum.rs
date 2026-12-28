@@ -506,6 +506,99 @@ impl Blake2sp {
     }
 }
 
+const P1: u64 = 0x9E37_79B1_85EB_CA87;
+const P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
+const P3: u64 = 0x1656_67B1_9E37_79F9;
+const P4: u64 = 0x85EB_CA77_C2B2_AE63;
+const P5: u64 = 0x27D4_EB2F_1656_67C5;
+
+/// XXH64 with a seed of 0, which Zstandard uses.
+pub(crate) struct Xxh64 {
+    lanes: [u64; 4],
+    /// The start of a block that is not complete.
+    rest: [u8; 32],
+    len: u64,
+}
+
+impl Xxh64 {
+    pub(crate) fn new() -> Self {
+        Xxh64 {
+            lanes: [P1.wrapping_add(P2), P2, 0, P1.wrapping_neg()],
+            rest: [0; 32],
+            len: 0,
+        }
+    }
+
+    fn round(lane: u64, word: u64) -> u64 {
+        lane.wrapping_add(word.wrapping_mul(P2))
+            .rotate_left(31)
+            .wrapping_mul(P1)
+    }
+
+    fn block(lanes: &mut [u64; 4], block: &[u8; 32]) {
+        for (lane, word) in lanes.iter_mut().zip(block.as_chunks::<8>().0) {
+            *lane = Self::round(*lane, u64::from_le_bytes(*word));
+        }
+    }
+
+    pub(crate) fn update(&mut self, mut data: &[u8]) {
+        let used = (self.len % 32) as usize;
+        self.len += data.len() as u64;
+        if used > 0 {
+            let n = data.len().min(32 - used);
+            self.rest[used..used + n].copy_from_slice(&data[..n]);
+            data = &data[n..];
+            if used + n < 32 {
+                return;
+            }
+            Self::block(&mut self.lanes, &self.rest);
+        }
+        let (blocks, rest) = data.as_chunks::<32>();
+        let mut lanes = self.lanes;
+        for b in blocks {
+            Self::block(&mut lanes, b);
+        }
+        self.lanes = lanes;
+        self.rest[..rest.len()].copy_from_slice(rest);
+    }
+
+    pub(crate) fn finish(&self) -> u64 {
+        let [a, b, c, d] = self.lanes;
+        let mut h = if self.len < 32 {
+            P5
+        } else {
+            let sum = a
+                .rotate_left(1)
+                .wrapping_add(b.rotate_left(7))
+                .wrapping_add(c.rotate_left(12))
+                .wrapping_add(d.rotate_left(18));
+            self.lanes.iter().fold(sum, |h, lane| {
+                (h ^ Self::round(0, *lane))
+                    .wrapping_mul(P1)
+                    .wrapping_add(P4)
+            })
+        };
+        h = h.wrapping_add(self.len);
+        let (words, rest) = self.rest[..(self.len % 32) as usize].as_chunks::<8>();
+        for w in words {
+            h ^= Self::round(0, u64::from_le_bytes(*w));
+            h = h.rotate_left(27).wrapping_mul(P1).wrapping_add(P4);
+        }
+        let (words, rest) = rest.as_chunks::<4>();
+        for w in words {
+            h ^= (u32::from_le_bytes(*w) as u64).wrapping_mul(P1);
+            h = h.rotate_left(23).wrapping_mul(P2).wrapping_add(P3);
+        }
+        for b in rest {
+            h ^= (*b as u64).wrapping_mul(P5);
+            h = h.rotate_left(11).wrapping_mul(P1);
+        }
+        h = (h ^ h >> 33).wrapping_mul(P2);
+        h = (h ^ h >> 29).wrapping_mul(P3);
+        h ^ h >> 32
+    }
+}
+
 /// A checksum to compare the unpacked data with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Expected {
@@ -606,5 +699,13 @@ mod tests {
             hex(&Blake2sp::new().finish()),
             "dd0e891776933f43c7d032b08a917e25741f8aa9a12c12e1cac8801500f2ca4f"
         );
+        let xxh = |parts: &[&[u8]]| {
+            let mut x = Xxh64::new();
+            parts.iter().for_each(|p| x.update(p));
+            x.finish()
+        };
+        assert_eq!(xxh(&[]), 0xEF46_DB37_51D8_E999);
+        assert_eq!(xxh(&[b"abc"]), 0x44BC_2CF5_AD77_0999);
+        assert_eq!(xxh(&[&long[..63], &long[63..]]), xxh(&[&long]));
     }
 }

@@ -104,6 +104,24 @@ fn spend(memory: &mut ListMemory, e: &RarEntry) -> Result<()> {
 }
 
 /// Reads the headers of all entries. If only a part of them can be read, this also returns why.
+/// Whether an archive starts here. The checksum of the first header shows that it is not only the
+/// text to look for in a program that works with archives.
+pub(crate) fn is_start(data: &[u8]) -> bool {
+    if let Some(h) = data.strip_prefix(&MAGIC4) {
+        let size = h.get(5..7).map_or(0, |s| u16::from_le_bytes([s[0], s[1]]));
+        let header = h.get(2..size as usize);
+        return header.is_some_and(|b| b[0] == 0x73 && h[..2] == crc32(0, b).to_le_bytes()[..2]);
+    }
+    let Some(h) = data.strip_prefix(&MAGIC5) else {
+        return false;
+    };
+    let mut f = Fields(h.get(4..).unwrap_or_default());
+    let size = number(&mut f).unwrap_or(0) as usize;
+    let end = (h.len() - f.0.len()).saturating_add(size);
+    let header = h.get(4..end).filter(|_| size > 0);
+    header.is_some_and(|b| h[..4] == crc32(0, b).to_le_bytes())
+}
+
 pub(crate) fn read_index(
     source: &Source,
     memory: &mut ListMemory,

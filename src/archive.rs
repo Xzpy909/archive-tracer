@@ -1,4 +1,6 @@
+use crate::codec::bzip2::{self, Bzip2};
 use crate::codec::xz::{self, Xz};
+use crate::codec::zstd::{self, Zstd};
 use crate::crypto::{Password, Secret};
 use crate::entry::{Entry, EntryKind, unix_time};
 use crate::error::{Error, Result};
@@ -10,7 +12,7 @@ use crate::format::tar::{self, TarCursor, TarSource};
 use crate::format::zip::{self, ZipCursor, ZipEntry};
 use crate::format::{Cursor, DynRead};
 use crate::names::{NameEncoding, Names};
-use crate::source::{Budget, Limits, ListMemory, Source};
+use crate::source::{Budget, Limits, ListMemory, Source, read_vec};
 use crate::volumes::{Joined, Missing, Volumes};
 use extract_tracer::Stop;
 use std::fs::File;
@@ -29,12 +31,20 @@ pub enum Format {
     Gzip,
     /// A file packed with xz, that does not contain a tar archive.
     Xz,
+    /// A file packed with bzip2, that does not contain a tar archive.
+    Bzip2,
+    /// A file packed with Zstandard, that does not contain a tar archive.
+    Zstd,
     /// A tar archive.
     Tar,
     /// A tar archive packed with gzip.
     TarGz,
     /// A tar archive packed with xz.
     TarXz,
+    /// A tar archive packed with bzip2.
+    TarBz2,
+    /// A tar archive packed with Zstandard.
+    TarZst,
     /// A 7z archive.
     SevenZ,
     /// A RAR archive.
@@ -90,15 +100,17 @@ enum Index {
 /// The formats differ in how fast a single entry can be reached:
 /// - In ZIP and plain tar archives, and those of 7z and RAR that are not solid, only that entry
 ///   has to be unpacked.
-/// - In solid archives, and in `.tar.gz` and `.tar.xz`, everything before it has to be unpacked
-///   too. To read several entries of such an archive, use [`walk`](Self::walk), which unpacks
-///   everything only once.
+/// - In solid archives, and in tar archives that are packed, such as `.tar.gz`, everything before
+///   it has to be unpacked too. To read several entries of such an archive, use
+///   [`walk`](Self::walk), which unpacks everything only once.
+///
+/// ZIP, 7z and RAR archives can also be inside of a program that unpacks them.
 pub struct Archive {
     source: Source,
     format: Format,
     list: List,
     limits: Limits,
-    /// The name of the file inside a gzip or xz file, if that does not say it.
+    /// The name of the file inside a packed file, if that does not say it.
     name: String,
     name_encoding: NameEncoding,
     to_utc: Option<Arc<ToUtc>>,
@@ -145,9 +157,11 @@ impl Archive {
         })?;
         // `Whiplash.txt.gz` contains `Whiplash.txt`.
         let path = Path::new(&volumes.name);
-        let is_packed = path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("gz") || e.eq_ignore_ascii_case("xz"));
+        let is_packed = path.extension().is_some_and(|e| {
+            ["gz", "xz", "bz2", "zst"]
+                .iter()
+                .any(|p| e.eq_ignore_ascii_case(p))
+        });
         let name = if is_packed {
             path.file_stem()
         } else {
@@ -202,7 +216,7 @@ impl Archive {
         let OpenOptions { limits, password } = options;
         source.secret = password.map(|p| Arc::new(Secret::new(p)));
         let mut archive = Archive {
-            format: find_format(&source, &limits)?,
+            format: find_format(&mut source, &limits)?,
             source,
             list: List::default(),
             limits,
@@ -482,6 +496,10 @@ impl Archive {
                         Box::new(budget.limit(data))
                     }
                     Format::Xz | Format::TarXz => Box::new(budget.limit(Xz::new(all, max_memory))),
+                    Format::Bzip2 | Format::TarBz2 => Box::new(budget.limit(Bzip2::new(all))),
+                    Format::Zstd | Format::TarZst => {
+                        Box::new(budget.limit(Zstd::new(all, max_memory)?))
+                    }
                     _ => {
                         return Ok(Walk::new(TarCursor::new(
                             TarSource::Plain(all),
@@ -490,10 +508,11 @@ impl Archive {
                         )));
                     }
                 };
-                if matches!(self.format, Format::TarGz | Format::TarXz) {
-                    Box::new(TarCursor::new(TarSource::Packed(packed), budget, names))
-                } else {
-                    Box::new(SingleCursor::new(entry, packed))
+                match self.format {
+                    Format::TarGz | Format::TarXz | Format::TarBz2 | Format::TarZst => {
+                        Box::new(TarCursor::new(TarSource::Packed(packed), budget, names))
+                    }
+                    _ => Box::new(SingleCursor::new(entry, packed)),
                 }
             }
         };
@@ -520,37 +539,105 @@ impl Archive {
     }
 }
 
-fn find_format(source: &Source, limits: &Limits) -> Result<Format> {
+/// Finds out what kind of archive this is. If it is inside of a program, this also sets where it
+/// starts.
+fn find_format(source: &mut Source, limits: &Limits) -> Result<Format> {
     let all = || source.section(0, source.len);
     let mut start = Vec::new();
-    source.section(0, 8).read_to_end(&mut start)?;
+    source.section(0, 10).read_to_end(&mut start)?;
+    let choose = |is_tar, packed_tar, single| if is_tar { packed_tar } else { single };
     Ok(if start.starts_with(&sevenz::MAGIC) {
         Format::SevenZ
     } else if start.starts_with(&rar::MAGIC5) || start.starts_with(&rar::MAGIC4) {
         Format::Rar
     } else if start.starts_with(&[0x1F, 0x8B]) {
-        if tar::is_tar(Gzip::new(all())?.0) {
-            Format::TarGz
-        } else {
-            Format::Gzip
-        }
+        let is_tar = tar::is_tar(Gzip::new(all())?.0);
+        choose(is_tar, Format::TarGz, Format::Gzip)
     } else if start.starts_with(&xz::MAGIC) {
-        if tar::is_tar(Xz::new(all(), limits.max_memory)) {
-            Format::TarXz
-        } else {
-            Format::Xz
-        }
+        let is_tar = tar::is_tar(Xz::new(all(), limits.max_memory));
+        choose(is_tar, Format::TarXz, Format::Xz)
+    } else if start.starts_with(&bzip2::MAGIC)
+        && matches!(start.get(4..), Some(b) if b == bzip2::BLOCK || b == bzip2::END)
+    {
+        choose(
+            tar::is_tar(Bzip2::new(all())),
+            Format::TarBz2,
+            Format::Bzip2,
+        )
+    } else if has_zstd(source)? {
+        let is_tar = tar::is_tar(Zstd::new(all(), limits.max_memory)?);
+        choose(is_tar, Format::TarZst, Format::Zstd)
     } else if tar::is_tar(all()) {
         Format::Tar
     } else if [zip::LOCAL, zip::END, zip::END64]
         .iter()
         .any(|m| start.starts_with(&m.to_le_bytes()))
-        || zip::has_end(source)
     {
         Format::Zip
     } else {
-        return Err(Error::UnknownFormat);
+        let zip = zip::find_start(source);
+        match find_in_program(source)? {
+            // An archive can contain another one, so the first one counts.
+            Some((format, at)) if zip.is_none_or(|z| at < z) => {
+                let mut volumes = source.volumes.to_vec();
+                volumes[0] = at;
+                source.volumes = Arc::new(volumes);
+                format
+            }
+            _ if zip.is_some() => Format::Zip,
+            _ => return Err(Error::UnknownFormat),
+        }
     })
+}
+
+/// Whether there is a Zstandard frame, maybe behind some that contain something else.
+fn has_zstd(source: &Source) -> Result<bool> {
+    let mut at = 0u64;
+    for _ in 0..16 {
+        let mut start = Vec::new();
+        source.section(at, 8).read_to_end(&mut start)?;
+        if start.starts_with(&zstd::MAGIC) {
+            return Ok(true);
+        }
+        let Some(size) = start.first_chunk().and_then(|s| zstd::skippable(*s)) else {
+            break;
+        };
+        at += 8 + size as u64;
+    }
+    Ok(false)
+}
+
+/// Finds a 7z or RAR archive in a program that unpacks it. ZIP archives are found by their end.
+fn find_in_program(source: &Source) -> Result<Option<(Format, u64)>> {
+    /// These programs are small.
+    const MAX_PROGRAM: u64 = 1 << 22;
+    // Windows, Linux, scripts, and macOS. In other files, such as the image of a disk, it would be
+    // wrong to only show an archive that happens to be there.
+    let starts: [&[u8]; 6] = [
+        b"MZ",
+        b"\x7FELF",
+        b"#!",
+        &[0xCF, 0xFA, 0xED, 0xFE],
+        &[0xCE, 0xFA, 0xED, 0xFE],
+        &[0xCA, 0xFE, 0xBA, 0xBE],
+    ];
+    let mut start = Vec::new();
+    source.section(0, 4).read_to_end(&mut start)?;
+    if !starts.iter().any(|s| start.starts_with(s)) {
+        return Ok(None);
+    }
+    let end = source.volumes.get(1).copied().unwrap_or(source.len);
+    // The first headers of the archive follow after it.
+    let len = end.min(MAX_PROGRAM + (1 << 10));
+    let data = read_vec(source.section(0, len), len)?;
+    Ok((0..data.len()).find_map(|i| {
+        let format = match data[i] {
+            b'7' if sevenz::is_start(&data[i..]) => Format::SevenZ,
+            b'R' if rar::is_start(&data[i..]) => Format::Rar,
+            _ => return None,
+        };
+        Some((format, i as u64))
+    }))
 }
 
 /// Goes over the entries of an archive. This implements [`Read`] for the data of the current

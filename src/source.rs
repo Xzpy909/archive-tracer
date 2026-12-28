@@ -145,7 +145,8 @@ pub(crate) struct Source {
     /// Makes all reading fail.
     pub(crate) stop: Option<Stop>,
     pub(crate) secret: Option<Arc<Secret>>,
-    /// Where each file starts, if the archive is split into files with their own headers.
+    /// Where each part starts, if the archive is split into files with their own headers. If the first
+    /// one is a program, this is where the archive in it starts.
     pub(crate) volumes: Arc<Vec<u64>>,
     /// The name of a file to look for, if there should be more.
     pub(crate) missing: Option<Arc<str>>,
@@ -177,6 +178,11 @@ impl Source {
         let mut volume = self.clone();
         volume.len = end.unwrap_or(self.len);
         Some((start, volume))
+    }
+
+    /// Where the archive starts. This is not 0 if it is inside of a program.
+    pub(crate) fn start(&self) -> u64 {
+        self.volumes.first().copied().unwrap_or(0)
     }
 
     pub(crate) fn missing_volume(&self) -> Error {
