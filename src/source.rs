@@ -1,5 +1,6 @@
 //! Access to the file with the archive, and the limits for what comes out of it.
 
+use crate::crypto::Secret;
 use crate::error::{AFTER_ERROR, Error, Result};
 use extract_tracer::Stop;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -18,7 +19,8 @@ pub struct Limits {
     /// has to be unpacked only to get to what is behind it. There is no such limit by default.
     pub max_size: Option<u64>,
     /// How many times larger than the archive the unpacked data may be. This only counts from
-    /// [`free_size`](Self::free_size) on. The default is 2000.
+    /// [`free_size`](Self::free_size) on, and gives
+    /// [`Error::RatioExceeded`](crate::Error::RatioExceeded). The default is 2000.
     pub max_ratio: Option<u64>,
     /// How much can always be unpacked, whatever the ratio is. The default is 1 GiB.
     pub free_size: u64,
@@ -74,7 +76,11 @@ impl ListMemory {
 
 /// What may still be unpacked in one pass.
 #[derive(Clone)]
-pub(crate) struct Budget(Arc<AtomicU64>);
+pub(crate) struct Budget {
+    left: Arc<AtomicU64>,
+    /// Whether this comes from `max_ratio`, and not from `max_size`.
+    is_by_ratio: bool,
+}
 
 impl Budget {
     pub(crate) fn new(limits: &Limits, packed: u64) -> Self {
@@ -82,18 +88,21 @@ impl Budget {
             Some(r) => packed.saturating_mul(r).max(limits.free_size),
             None => u64::MAX,
         };
-        Budget(Arc::new(AtomicU64::new(
-            by_ratio.min(limits.max_size.unwrap_or(u64::MAX)),
-        )))
+        let max_size = limits.max_size.unwrap_or(u64::MAX);
+        Budget {
+            left: Arc::new(AtomicU64::new(by_ratio.min(max_size))),
+            is_by_ratio: by_ratio < max_size,
+        }
     }
 
     pub(crate) fn spend(&self, n: u64) -> Result<()> {
         // Only one thread at a time uses this, so there is no need for more than two steps.
-        match self.0.load(Ordering::Relaxed).checked_sub(n) {
+        match self.left.load(Ordering::Relaxed).checked_sub(n) {
             Some(left) => {
-                self.0.store(left, Ordering::Relaxed);
+                self.left.store(left, Ordering::Relaxed);
                 Ok(())
             }
+            None if self.is_by_ratio => Err(Error::RatioExceeded),
             None => Err(Error::LimitExceeded("the archive unpacks to too much data")),
         }
     }
@@ -135,6 +144,7 @@ pub(crate) struct Source {
     pub(crate) len: u64,
     /// Makes all reading fail.
     pub(crate) stop: Option<Stop>,
+    pub(crate) secret: Option<Arc<Secret>>,
 }
 
 impl Source {
@@ -144,7 +154,13 @@ impl Source {
             file: Arc::new(Mutex::new(file)),
             len,
             stop: None,
+            secret: None,
         })
+    }
+
+    /// The password, for something that needs it.
+    pub(crate) fn secret(&self) -> Result<&Secret> {
+        self.secret.as_deref().ok_or(Error::Encrypted)
     }
 
     /// Reads from `start` on, but no more than `len` bytes.

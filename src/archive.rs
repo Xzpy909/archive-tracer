@@ -1,4 +1,5 @@
 use crate::codec::xz::{self, Xz};
+use crate::crypto::{Password, Secret};
 use crate::entry::{Entry, EntryKind, unix_time};
 use crate::error::{Error, Result};
 use crate::format::gzip::Gzip;
@@ -8,12 +9,14 @@ use crate::format::single::SingleCursor;
 use crate::format::tar::{self, TarCursor, TarSource};
 use crate::format::zip::{self, ZipCursor, ZipEntry};
 use crate::format::{Cursor, DynRead};
+use crate::names::{NameEncoding, Names};
 use crate::source::{Budget, Limits, ListMemory, Source};
 use extract_tracer::Stop;
 use std::fs::File;
 use std::io::{self, Read, Seek};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 /// The kind of an archive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -37,13 +40,47 @@ pub enum Format {
     Rar,
 }
 
+/// How to open an archive. [`Limits`] can be used in place of this.
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+pub struct OpenOptions {
+    /// Limits for unpacking.
+    pub limits: Limits,
+    /// The password, if one is known. It does no harm if the archive does not need it.
+    pub password: Option<Password>,
+}
+
+impl OpenOptions {
+    /// Sets [`limits`](Self::limits).
+    pub fn limits(mut self, limits: Limits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Sets [`password`](Self::password).
+    pub fn password(mut self, password: impl Into<Password>) -> Self {
+        self.password = Some(password.into());
+        self
+    }
+}
+
+impl From<Limits> for OpenOptions {
+    fn from(limits: Limits) -> Self {
+        OpenOptions::default().limits(limits)
+    }
+}
+
+/// How much `check_password` unpacks at most.
+const MAX_TRIAL: u64 = 1 << 24;
+
 /// What was read of the archive when it was opened.
-#[derive(Clone)]
+#[derive(Default)]
 enum Index {
     Zip(Arc<Vec<ZipEntry>>),
     SevenZ(Arc<SevenZIndex>),
     Rar(Arc<RarIndex>),
     /// These formats have no list of their entries.
+    #[default]
     None,
 }
 
@@ -58,11 +95,24 @@ enum Index {
 pub struct Archive {
     source: Source,
     format: Format,
-    index: Index,
+    list: List,
     limits: Limits,
     /// The name of the file inside a gzip or xz file, if that does not say it.
     name: String,
+    name_encoding: NameEncoding,
+    to_utc: Option<Arc<ToUtc>>,
+}
+
+/// Turns a local time into the exact one.
+type ToUtc = dyn Fn(SystemTime) -> SystemTime + Send + Sync;
+
+#[derive(Default)]
+struct List {
+    index: Index,
+    /// For the caller. None if they were not read yet.
     entries: Option<Vec<Entry>>,
+    /// Why there are no more entries, if some are missing.
+    damage: Option<Error>,
 }
 
 impl Archive {
@@ -71,10 +121,13 @@ impl Archive {
         Self::open_with(path, Limits::default())
     }
 
-    /// Opens an archive in a file, with other limits than the default ones.
-    pub fn open_with(path: impl AsRef<Path>, limits: Limits) -> Result<Self> {
+    /// Opens an archive in a file with a password, or with other limits than the default ones.
+    ///
+    /// The password is only needed here if the list of entries is encrypted. If it is not, this
+    /// does not say whether the password is right, but [`check_password`](Self::check_password)
+    /// does.
+    pub fn open_with(path: impl AsRef<Path>, options: impl Into<OpenOptions>) -> Result<Self> {
         let path = path.as_ref();
-        let mut archive = Self::from_reader(File::open(path)?, limits)?;
         // `Whiplash.txt.gz` contains `Whiplash.txt`.
         let is_packed = path
             .extension()
@@ -84,70 +137,144 @@ impl Archive {
         } else {
             path.file_name()
         };
-        if let Some(name) = name.filter(|n| !n.is_empty()) {
-            archive.name = name.to_string_lossy().into_owned();
-        }
-        Ok(archive)
+        let name = name.filter(|n| !n.is_empty());
+        let name = name.map_or("data".into(), |n| n.to_string_lossy());
+        Self::read_from(File::open(path)?, options.into(), &name)
     }
 
     /// Opens an archive from anything that can be read, such as an [`io::Cursor`]. The archive
     /// must start at the start of the reader, wherever its position is.
-    pub fn from_reader(reader: impl Read + Seek + Send + 'static, limits: Limits) -> Result<Self> {
-        let source = Source::new(Box::new(reader))?;
-        let mut start = Vec::new();
-        source.section(0, 1024).read_to_end(&mut start)?;
-        let mut index = Index::None;
-        let mut memory = ListMemory::new(&limits, source.len);
-        let format = if start.starts_with(&sevenz::MAGIC) {
-            index = Index::SevenZ(Arc::new(sevenz::read_index(
-                &source,
-                limits.max_memory,
-                &mut memory,
-            )?));
-            Format::SevenZ
-        } else if start.starts_with(&rar::MAGIC5) || start.starts_with(&rar::MAGIC4) {
-            index = Index::Rar(Arc::new(rar::read_index(&source, &mut memory)?));
-            Format::Rar
-        } else if start.starts_with(&[0x1F, 0x8B]) {
-            if contains_tar(Gzip::new(source.section(0, source.len))?.0)? {
-                Format::TarGz
-            } else {
-                Format::Gzip
-            }
-        } else if start.starts_with(&xz::MAGIC) {
-            if contains_tar(Xz::new(source.section(0, source.len), limits.max_memory))? {
-                Format::TarXz
-            } else {
-                Format::Xz
-            }
-        } else if start.first_chunk().is_some_and(tar::is_header)
-            || (start.len() == 1024 && start.iter().all(|b| *b == 0))
-        {
-            Format::Tar
-        } else if [zip::LOCAL, zip::END, zip::END64]
-            .iter()
-            .any(|m| start.starts_with(&m.to_le_bytes()))
-            || zip::has_end(&source)
-        {
-            index = Index::Zip(Arc::new(zip::read_index(&source, &mut memory)?));
-            Format::Zip
-        } else {
-            return Err(Error::UnknownFormat);
-        };
-        let entries = match &index {
-            Index::Zip(i) => Some(i.iter().map(|e| e.entry.clone()).collect()),
-            Index::SevenZ(i) => Some(i.entries().cloned().collect()),
-            Index::Rar(i) => Some(i.entries().cloned().collect()),
-            Index::None => None,
-        };
-        Ok(Archive {
+    pub fn from_reader(
+        reader: impl Read + Seek + Send + 'static,
+        options: impl Into<OpenOptions>,
+    ) -> Result<Self> {
+        Self::read_from(reader, options.into(), "data")
+    }
+
+    fn read_from(
+        reader: impl Read + Seek + Send + 'static,
+        options: OpenOptions,
+        name: &str,
+    ) -> Result<Self> {
+        let OpenOptions { limits, password } = options;
+        let mut source = Source::new(Box::new(reader))?;
+        source.secret = password.map(|p| Arc::new(Secret::new(p)));
+        let mut archive = Archive {
+            format: find_format(&source, &limits)?,
             source,
-            format,
-            index,
+            list: List::default(),
             limits,
-            name: "data".into(),
-            entries,
-        })
+            name: name.to_owned(),
+            name_encoding: NameEncoding::Auto,
+            to_utc: None,
+        };
+        archive.read_list()?;
+        Ok(archive)
+    }
+
+    /// Reads the list of entries, if the format has one.
+    fn read_list(&mut self) -> Result<()> {
+        self.list = match self.format {
+            Format::SevenZ => {
+                let mut memory = ListMemory::new(&self.limits, self.source.len);
+                // 7-Zip does the same with files without a name.
+                let unnamed = self.name.rsplit_once('.').map_or(&*self.name, |n| n.0);
+                let max_memory = self.limits.max_memory;
+                let index = sevenz::read_index(&self.source, max_memory, &mut memory, unnamed)?;
+                List {
+                    entries: Some(index.entries().cloned().collect()),
+                    index: Index::SevenZ(Arc::new(index)),
+                    damage: None,
+                }
+            }
+            Format::Rar => {
+                let (mut index, damage) = self
+                    .read_named(NameEncoding::Windows1252, |memory, names| {
+                        rar::read_index(&self.source, memory, names)
+                    })?;
+                self.correct_times(index.entries_mut());
+                List {
+                    entries: Some(index.entries().cloned().collect()),
+                    index: Index::Rar(Arc::new(index)),
+                    damage,
+                }
+            }
+            Format::Zip => {
+                let (mut index, damage) = self
+                    .read_named(NameEncoding::Cp437, |memory, names| {
+                        zip::read_index(&self.source, memory, names)
+                    })?;
+                self.correct_times(index.iter_mut().map(|e| &mut e.entry));
+                List {
+                    entries: Some(index.iter().map(|e| e.entry.clone()).collect()),
+                    index: Index::Zip(Arc::new(index)),
+                    damage,
+                }
+            }
+            _ => List::default(),
+        };
+        Ok(())
+    }
+
+    fn correct_times<'a>(&self, entries: impl Iterator<Item = &'a mut Entry>) {
+        if let Some(to_utc) = &self.to_utc {
+            entries.for_each(|e| e.correct_times(&**to_utc));
+        }
+    }
+
+    /// Reads a list with names that can be in different encodings.
+    fn read_named<T>(
+        &self,
+        usual: NameEncoding,
+        read: impl Fn(&mut ListMemory, &mut Names) -> Result<T>,
+    ) -> Result<T> {
+        let memory = || ListMemory::new(&self.limits, self.source.len);
+        let mut names = Names::new(self.name_encoding, usual);
+        let list = read(&mut memory(), &mut names)?;
+        if names.are_japanese() {
+            // Only now that all names are known.
+            return read(
+                &mut memory(),
+                &mut Names::new(NameEncoding::ShiftJis, usual),
+            );
+        }
+        Ok(list)
+    }
+
+    /// Reads names that are not UTF-8 in another encoding. By default, this is
+    /// [`NameEncoding::Auto`].
+    ///
+    /// This changes the names of all entries that come from this archive from now on. It does not
+    /// matter for 7z, and for names that the archive marks as UTF-8 or UTF-16.
+    pub fn set_name_encoding(&mut self, encoding: NameEncoding) -> Result<()> {
+        let before = std::mem::replace(&mut self.name_encoding, encoding);
+        self.read_list()
+            .inspect_err(|_| self.name_encoding = before)
+    }
+
+    /// Corrects the times of entries that have the local time of the computer that made the
+    /// archive, as [`Entry::local_time`] says.
+    ///
+    /// `to_utc` gets such a time as if it was in UTC, and returns the exact one. This library does
+    /// not know the time zone of the computer, but there are others for that. Most programs assume
+    /// that the archive comes from the same time zone.
+    pub fn set_local_time(
+        &mut self,
+        to_utc: impl Fn(SystemTime) -> SystemTime + Send + Sync + 'static,
+    ) -> Result<()> {
+        let before = self.to_utc.replace(Arc::new(to_utc));
+        self.read_list().inspect_err(|_| self.to_utc = before)
+    }
+
+    /// The limits for unpacking.
+    pub fn limits(&self) -> &Limits {
+        &self.limits
+    }
+
+    /// Changes the limits for everything that is read from now on. After
+    /// [`Error::RatioExceeded`], this makes it possible to try again without a limit.
+    pub fn set_limits(&mut self, limits: Limits) {
+        self.limits = limits;
     }
 
     /// The kind of this archive.
@@ -155,25 +282,101 @@ impl Archive {
         self.format
     }
 
+    /// Sets the password for everything that is read from now on.
+    ///
+    /// This does not look at the archive, so a wrong password only turns out when
+    /// [`check_password`](Self::check_password) is called, or data is read.
+    pub fn set_password(&mut self, password: impl Into<Password>) {
+        self.source.secret = Some(Arc::new(Secret::new(password.into())));
+    }
+
+    /// Tries the password on the entry where that takes the least time.
+    ///
+    /// The result is `Ok` if nothing is encrypted, or if the password seems to be right. Otherwise
+    /// it is [`Error::Encrypted`] without a password, and one of these with a wrong one:
+    ///
+    /// | Format | Error for a wrong password |
+    /// |---|---|
+    /// | RAR 5 and later | [`Error::WrongPassword`] |
+    /// | ZIP with AES | [`Error::WrongPassword`]. One in 65,536 wrong ones is not noticed, and gives [`Error::Checksum`] or [`Error::Corrupt`]. |
+    /// | ZIP with the old encryption | [`Error::WrongPassword`], but [`Error::WrongPasswordOrDamaged`] for one in 256. |
+    /// | 7z, RAR 3 and 4 | [`Error::WrongPasswordOrDamaged`], as these formats have nothing to tell the two apart. |
+    ///
+    /// Reading data and opening an archive give the same errors. Where the format makes it
+    /// possible to know that the password is right, damaged data gives [`Error::Checksum`] or
+    /// [`Error::Corrupt`] as without encryption.
+    ///
+    /// For the last two rows, this has to unpack the entry, up to 16 MiB of it. If a larger one has
+    /// an error only after that, it is not noticed here. In a ZIP or RAR archive, each file can
+    /// have another password, and this only looks at one of them. Errors that have nothing to do
+    /// with the password are not reported here, unless reading the file fails.
+    pub fn check_password(&self) -> Result<()> {
+        let entry = match &self.list.index {
+            Index::Zip(i) => zip::easiest_encrypted(i),
+            Index::SevenZ(i) => i.easiest_encrypted(),
+            Index::Rar(i) => i.easiest_encrypted(),
+            Index::None => None,
+        };
+        let Some(entry) = entry else {
+            return Ok(());
+        };
+        let mut walk = self.read_entry(entry)?;
+        let result = match walk.cursor.open_encrypted() {
+            Ok(true) => Ok(()),
+            Ok(false) => io::copy(&mut walk.take(MAX_TRIAL), &mut io::sink())
+                .map(drop)
+                .map_err(Error::from),
+            Err(e) => Err(e),
+        };
+        match result {
+            Err(
+                e @ (Error::Io(_)
+                | Error::Encrypted
+                | Error::WrongPassword
+                | Error::WrongPasswordOrDamaged),
+            ) => Err(e),
+            _ => Ok(()),
+        }
+    }
+
     /// All entries, in the order that they have in the archive.
     ///
     /// For tar archives, this goes over the whole archive, and unpacks it if it is packed. It does
     /// so only once.
+    ///
+    /// If the archive is damaged or cut off so that some entries are missing, this is an error.
+    /// [`known_entries`](Self::known_entries) has the others then.
     pub fn entries(&mut self) -> Result<&[Entry]> {
-        let entries = match self.entries.take() {
-            Some(e) => e,
-            None => {
-                let mut walk = self.walk()?;
-                let mut entries = Vec::new();
-                let mut memory = ListMemory::new(&self.limits, self.source.len);
-                while let Some(e) = walk.next_entry()? {
-                    memory.spend(e.memory())?;
-                    entries.push(e.clone());
+        self.known_entries()?;
+        match &self.list.damage {
+            Some(e) => Err(e.again()),
+            None => Ok(self.list.entries.as_deref().unwrap_or_default()),
+        }
+    }
+
+    /// Like [`entries`](Self::entries), but if the archive is damaged, this has the entries that
+    /// could be found. This is only an error if there are none.
+    ///
+    /// Some of these entries may be damaged, too.
+    pub fn known_entries(&mut self) -> Result<&[Entry]> {
+        if self.list.entries.is_none() {
+            let mut walk = self.walk()?;
+            let mut entries = Vec::new();
+            let mut memory = ListMemory::new(&self.limits, self.source.len);
+            let result = loop {
+                match walk.next_entry() {
+                    Ok(Some(e)) => {
+                        memory.spend(e.memory())?;
+                        entries.push(e.clone());
+                    }
+                    Ok(None) => break Ok(()),
+                    Err(e) => break Err(e),
                 }
-                entries
-            }
-        };
-        Ok(self.entries.insert(entries))
+            };
+            self.list.damage = crate::format::damage(result, &entries)?;
+            self.list.entries = Some(entries);
+        }
+        Ok(self.list.entries.as_deref().unwrap_or_default())
     }
 
     /// Goes over all entries and their data. This is the fastest way to read more than one entry.
@@ -188,7 +391,8 @@ impl Archive {
         let mut source = self.source.clone();
         source.stop = stop;
         let all = source.section(0, source.len);
-        let cursor: Box<dyn Cursor> = match &self.index {
+        let mut names = Names::new(self.name_encoding, NameEncoding::Windows1252);
+        let cursor: Box<dyn Cursor> = match &self.list.index {
             Index::Zip(i) => Box::new(ZipCursor::new(source, i.clone(), budget, max_memory)),
             Index::SevenZ(i) => Box::new(SevenZCursor::new(source, i.clone(), budget, max_memory)),
             Index::Rar(i) => Box::new(RarCursor::new(source, i.clone(), budget, max_memory)),
@@ -200,10 +404,8 @@ impl Archive {
                     Format::Gzip | Format::TarGz => {
                         let (data, header) = Gzip::new(all)?;
                         // Only the last part of the name, as it is not meant to have a path.
-                        let name = header
-                            .name
-                            .as_deref()
-                            .and_then(|n| n.rsplit(['/', '\\']).next());
+                        let name = header.name.map(|n| names.decode(&n));
+                        let name = name.as_deref().and_then(|n| n.rsplit(['/', '\\']).next());
                         if let Some(name) = name.filter(|n| !matches!(*n, "" | "." | "..")) {
                             entry.path = name.into();
                         }
@@ -213,18 +415,28 @@ impl Archive {
                         Box::new(budget.limit(data))
                     }
                     Format::Xz | Format::TarXz => Box::new(budget.limit(Xz::new(all, max_memory))),
-                    _ => return Ok(Walk::new(TarCursor::new(TarSource::Plain(all), budget))),
+                    _ => {
+                        return Ok(Walk::new(TarCursor::new(
+                            TarSource::Plain(all),
+                            budget,
+                            names,
+                        )));
+                    }
                 };
                 if matches!(self.format, Format::TarGz | Format::TarXz) {
-                    Box::new(TarCursor::new(TarSource::Packed(packed), budget))
+                    Box::new(TarCursor::new(TarSource::Packed(packed), budget, names))
                 } else {
                     Box::new(SingleCursor::new(entry, packed))
                 }
             }
         };
+        // Without a list, the cursor finds out itself.
+        let damage = self.list.damage.as_ref();
+        let damage = damage.filter(|_| !matches!(self.list.index, Index::None));
         Ok(Walk {
             cursor,
             entry: None,
+            damage: damage.map(Error::again),
         })
     }
 
@@ -241,11 +453,37 @@ impl Archive {
     }
 }
 
-fn contains_tar(mut data: impl Read) -> Result<bool> {
+fn find_format(source: &Source, limits: &Limits) -> Result<Format> {
+    let all = || source.section(0, source.len);
     let mut start = Vec::new();
-    // If the data is damaged, it will turn out when it is read.
-    let _ = data.by_ref().take(512).read_to_end(&mut start);
-    Ok(start.first_chunk().is_some_and(tar::is_header))
+    source.section(0, 8).read_to_end(&mut start)?;
+    Ok(if start.starts_with(&sevenz::MAGIC) {
+        Format::SevenZ
+    } else if start.starts_with(&rar::MAGIC5) || start.starts_with(&rar::MAGIC4) {
+        Format::Rar
+    } else if start.starts_with(&[0x1F, 0x8B]) {
+        if tar::is_tar(Gzip::new(all())?.0) {
+            Format::TarGz
+        } else {
+            Format::Gzip
+        }
+    } else if start.starts_with(&xz::MAGIC) {
+        if tar::is_tar(Xz::new(all(), limits.max_memory)) {
+            Format::TarXz
+        } else {
+            Format::Xz
+        }
+    } else if tar::is_tar(all()) {
+        Format::Tar
+    } else if [zip::LOCAL, zip::END, zip::END64]
+        .iter()
+        .any(|m| start.starts_with(&m.to_le_bytes()))
+        || zip::has_end(source)
+    {
+        Format::Zip
+    } else {
+        return Err(Error::UnknownFormat);
+    })
 }
 
 /// Goes over the entries of an archive. This implements [`Read`] for the data of the current
@@ -269,6 +507,8 @@ fn contains_tar(mut data: impl Read) -> Result<bool> {
 pub struct Walk {
     cursor: Box<dyn Cursor>,
     entry: Option<Entry>,
+    /// What to say at the end, if entries are missing.
+    damage: Option<Error>,
 }
 
 impl Walk {
@@ -276,14 +516,21 @@ impl Walk {
         Walk {
             cursor: Box::new(cursor),
             entry: None,
+            damage: None,
         }
     }
 
     /// Goes to the next entry, whether or not the data of the current one was read. Returns None
-    /// after the last one.
+    /// after the last one. If the archive is damaged so that some entries are missing, there is an
+    /// error after those that could be found.
     pub fn next_entry(&mut self) -> Result<Option<&Entry>> {
         self.entry = None;
         self.entry = self.cursor.next()?;
+        if self.entry.is_none()
+            && let Some(e) = self.damage.take()
+        {
+            return Err(e);
+        }
         Ok(self.entry.as_ref())
     }
 

@@ -3,6 +3,7 @@
 use super::{Cursor, DynRead, text, until_zero};
 use crate::entry::{Entry, EntryKind, unix_time};
 use crate::error::{Error, Result, corrupt};
+use crate::names::Names;
 use crate::source::{Budget, Section, read_vec, skip};
 use std::io::{self, Read};
 use std::time::SystemTime;
@@ -42,8 +43,27 @@ impl Read for TarSource {
     }
 }
 
+/// Whether this is a tar archive. An empty one only has zeros, and seldom more than 10 KiB of them.
+/// Many other files start with zeros, such as images of disks.
+pub(crate) fn is_tar(mut data: impl Read) -> bool {
+    const MAX_EMPTY: u64 = 1 << 20;
+    let mut start = Vec::new();
+    // If the data is damaged, it will turn out when it is read.
+    let _ = data.by_ref().take(BLOCK as u64).read_to_end(&mut start);
+    let Some(block) = start.first_chunk::<BLOCK>() else {
+        return false;
+    };
+    if *block != [0; BLOCK] {
+        return is_header(block);
+    }
+    start.clear();
+    let n = data.take(MAX_EMPTY).read_to_end(&mut start);
+    n.is_ok_and(|n| n >= BLOCK && (n as u64) < MAX_EMPTY && n % BLOCK == 0)
+        && start.iter().all(|b| *b == 0)
+}
+
 /// Whether a block is the header of an entry.
-pub(crate) fn is_header(block: &[u8; BLOCK]) -> bool {
+fn is_header(block: &[u8; BLOCK]) -> bool {
     // Some old programs added up signed bytes.
     let sum = |f: fn(u8) -> i64| -> i64 {
         let blank = 8 * b' ' as i64;
@@ -94,11 +114,16 @@ fn decimal(field: &[u8]) -> Result<u64> {
     v.ok_or(Error::Corrupt("wrong number in a pax header"))
 }
 
-fn name(field: &[u8]) -> Result<String> {
+fn check_name(field: &[u8]) -> Result<&[u8]> {
     if field.len() > MAX_NAME {
         return Err(Error::LimitExceeded("a name is too long"));
     }
-    Ok(text(field))
+    Ok(field)
+}
+
+/// A name in a pax header, which is always UTF-8.
+fn name(field: &[u8]) -> Result<String> {
+    check_name(field).map(text)
 }
 
 /// Which parts of a file the archive has. All others are zeros.
@@ -202,6 +227,7 @@ struct Sparse {
 pub(crate) struct TarCursor {
     src: TarSource,
     budget: Budget,
+    names: Names,
     global: Pax,
     /// How much data of the current entry is left, and the padding behind it.
     left: u64,
@@ -211,10 +237,11 @@ pub(crate) struct TarCursor {
 }
 
 impl TarCursor {
-    pub(crate) fn new(src: TarSource, budget: Budget) -> Self {
+    pub(crate) fn new(src: TarSource, budget: Budget, names: Names) -> Self {
         TarCursor {
             src,
             budget,
+            names,
             global: Pax::default(),
             left: 0,
             padding: 0,
@@ -353,8 +380,14 @@ impl TarCursor {
                     self.global.map = None;
                     pax.read(&data)?;
                 }
-                b'L' => long_name = Some(name(until_zero(&self.long_header(packed)?))?),
-                b'K' => long_link = Some(name(until_zero(&self.long_header(packed)?))?),
+                b'L' => {
+                    let data = self.long_header(packed)?;
+                    long_name = Some(self.names.decode(check_name(until_zero(&data))?));
+                }
+                b'K' => {
+                    let data = self.long_header(packed)?;
+                    long_link = Some(self.names.decode(check_name(until_zero(&data))?));
+                }
                 // The name of the archive.
                 b'V' => {}
                 kind => {
@@ -379,9 +412,9 @@ impl TarCursor {
             let name = until_zero(&h[..100]);
             let prefix = until_zero(&h[345..500]);
             if h[257..263] == *b"ustar\0" && !prefix.is_empty() {
-                text(&[prefix, b"/", name].concat())
+                self.names.decode(&[prefix, b"/", name].concat())
             } else {
-                text(name)
+                self.names.decode(name)
             }
         };
         let path = pax
@@ -405,7 +438,8 @@ impl TarCursor {
             .or_else(|| unix_time(number(&h[136..148]).ok()?, 0));
         if matches!(kind, EntryKind::HardLink | EntryKind::Symlink) {
             let link = pax.link.or(long_link);
-            e.link_target = Some(link.unwrap_or_else(|| text(until_zero(&h[157..257]))));
+            e.link_target =
+                Some(link.unwrap_or_else(|| self.names.decode(until_zero(&h[157..257]))));
         }
         // Only files have data, though the size of others is not always 0. The list of names that
         // GNU tar can put in a folder is an exception.

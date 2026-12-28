@@ -1,6 +1,6 @@
 //! 7z archives.
 
-use super::{Checked, Cursor, DynRead, Fields};
+use super::{Checked, Cursor, DynRead, Fields, proves_little};
 use crate::checksum::{Expected, crc32};
 use crate::codec::bcj2::Bcj2;
 use crate::codec::bzip2::Bzip2;
@@ -10,6 +10,8 @@ use crate::codec::input::Input;
 use crate::codec::lzma::{Lzma2Decoder, LzmaDecoder, Properties};
 use crate::codec::ppmd::{MAX_ORDER, Ppmd7z};
 use crate::codec::window::{Decoded, Window};
+use crate::crypto::aes::Cbc;
+use crate::crypto::sevenz::Properties as AesProperties;
 use crate::entry::{Entry, EntryKind, windows_time};
 use crate::error::{Error, Result, corrupt, unsupported};
 use crate::source::{Budget, ListMemory, Source, read_vec, skip};
@@ -18,6 +20,7 @@ use std::sync::Arc;
 
 pub(crate) const MAGIC: [u8; 6] = *b"7z\xBC\xAF\x27\x1C";
 const START: u64 = 32;
+const AES: u64 = 0x06F1_0701;
 
 struct Coder {
     method: u64,
@@ -60,7 +63,48 @@ impl Folder {
     }
 
     fn is_encrypted(&self) -> bool {
-        self.coders.iter().any(|c| c.method == 0x06F1_0701)
+        self.coders.iter().any(|c| c.method == AES)
+    }
+
+    /// Whether errors in the data of this can come from a wrong password.
+    fn is_unsure(&self, source: &Source) -> Result<bool> {
+        Ok(
+            self.is_encrypted()
+                && !source.secret()?.is_proven()
+                && !self.proves_password(source)?,
+        )
+    }
+
+    /// The format has nothing to verify a password with, but 7-Zip fills the last block with zeros.
+    /// If they are there, the password is right. If not, another program could have made this.
+    fn proves_password(&self, source: &Source) -> Result<bool> {
+        let mut first = 0;
+        for (coder, &size) in self.coders.iter().zip(&self.sizes) {
+            let packed = self.packed.iter().find(|p| p.0 == first);
+            first += coder.inputs;
+            let Some(&(_, start, len)) = packed.filter(|_| coder.method == AES) else {
+                continue;
+            };
+            // With fewer zeros than that, it could be a coincidence.
+            let zeros = len.checked_sub(size).filter(|n| (4..16).contains(n));
+            let Some(zeros) = zeros.filter(|_| len % 16 == 0) else {
+                continue;
+            };
+            let p = AesProperties::new(&coder.properties)?;
+            let end = source.exact_section(start, len)?.end;
+            let iv = if len > 16 {
+                source.array(end - 32)?
+            } else {
+                p.iv
+            };
+            let mut block = [0; 16];
+            Cbc::new(source.section(end - 16, 16), &p.key(source.secret()?), iv)
+                .read_exact(&mut block)?;
+            if block[16 - zeros as usize..].iter().all(|b| *b == 0) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn open(&self, source: &Source, max_memory: u64) -> Result<DynRead> {
@@ -167,7 +211,12 @@ impl Folder {
             8 | 0x0303_0701 => branch(src, Branch::ArmThumb)?,
             9 | 0x0303_0805 => branch(src, Branch::Sparc)?,
             0xA => branch(src, Branch::Arm64)?,
-            0x06F1_0701 => return Err(Error::Encrypted),
+            AES => {
+                let p = AesProperties::new(p)?;
+                let key = p.key(source.secret()?);
+                // Behind this are the bytes that make the last block full.
+                Box::new(Cbc::new(src, &key, p.iv).take(size))
+            }
             m => return unsupported(format!("7z compression method {m:x}")),
         })
     }
@@ -467,6 +516,7 @@ struct File {
     is_empty_file: bool,
     is_deletion: bool,
     modified: Option<u64>,
+    created: Option<u64>,
     attributes: Option<u32>,
 }
 
@@ -523,14 +573,14 @@ fn read_files(f: &mut Fields, memory: &mut ListMemory) -> Result<Vec<File>> {
                     f.name = Some(String::from_utf16_lossy(&name));
                 }
             }
-            20 | 21 => {
+            18 | 20 | 21 => {
                 let has = p.optional_bits(n)?;
                 not_external(&mut p)?;
                 for (f, _) in files.iter_mut().zip(has).filter(|(_, has)| *has) {
-                    if id == 20 {
-                        f.modified = Some(p.u64()?);
-                    } else {
-                        f.attributes = Some(p.u32()?);
+                    match id {
+                        18 => f.created = Some(p.u64()?),
+                        20 => f.modified = Some(p.u64()?),
+                        _ => f.attributes = Some(p.u32()?),
                     }
                 }
             }
@@ -539,10 +589,12 @@ fn read_files(f: &mut Fields, memory: &mut ListMemory) -> Result<Vec<File>> {
     }
 }
 
+/// `unnamed` is what to call files without a name. 7-Zip makes them from the output of programs.
 pub(crate) fn read_index(
     source: &Source,
     max_memory: u64,
     memory: &mut ListMemory,
+    unnamed: &str,
 ) -> Result<SevenZIndex> {
     let h = source.array::<32>(0)?;
     if h[..6] != MAGIC {
@@ -573,7 +625,7 @@ pub(crate) fn read_index(
     for _ in 0..8 {
         let mut f = Fields(&header);
         match f.number()? {
-            1 => return read_header(&mut f, memory),
+            1 => return read_header(&mut f, memory, unnamed),
             23 => {
                 let (folders, _) = read_streams(&mut f, memory)?;
                 let [folder] = &folders[..] else {
@@ -581,11 +633,25 @@ pub(crate) fn read_index(
                 };
                 let size = folder.size();
                 memory.spend(size)?;
-                let unpacked = read_vec(folder.open(source, max_memory)?, size)?;
-                if folder.crc.is_some_and(|c| c != crc32(0, &unpacked)) {
-                    return Err(Error::Checksum);
+                let is_unsure = folder.is_unsure(source)?;
+                let data = folder.open(source, max_memory).map_err(|e| {
+                    if is_unsure {
+                        e.or_wrong_password_at_start()
+                    } else {
+                        e
+                    }
+                })?;
+                let unpacked = read_vec(data, size).and_then(|data| match folder.crc {
+                    Some(c) if c != crc32(0, &data) => Err(Error::Checksum),
+                    _ => Ok(data),
+                });
+                header = match unpacked {
+                    Err(e) if is_unsure => return Err(e.or_wrong_password()),
+                    unpacked => unpacked?,
+                };
+                if folder.is_encrypted() && (!is_unsure || folder.crc.is_some()) {
+                    source.secret()?.set_proven();
                 }
-                header = unpacked;
             }
             _ => return wrong_header(),
         }
@@ -593,7 +659,7 @@ pub(crate) fn read_index(
     wrong_header()
 }
 
-fn read_header(f: &mut Fields, memory: &mut ListMemory) -> Result<SevenZIndex> {
+fn read_header(f: &mut Fields, memory: &mut ListMemory, unnamed: &str) -> Result<SevenZIndex> {
     let mut id = f.number()?;
     if id == 2 {
         // Properties of the archive, none of which are in use.
@@ -632,8 +698,17 @@ fn read_header(f: &mut Fields, memory: &mut ListMemory) -> Result<SevenZIndex> {
     });
     let mut places = places.peekable();
     let mut entries = Vec::new();
+    let mut unnamed_count = 0;
     for file in files {
-        let name = file.name.unwrap_or_default();
+        let is_dir = file.has_no_data && !file.is_empty_file;
+        let mut name = file.name.unwrap_or_default();
+        if name.is_empty() && !is_dir {
+            unnamed_count += 1;
+            name = match unnamed_count {
+                1 => unnamed.to_owned(),
+                n => format!("{unnamed} ({n})"),
+            };
+        }
         let place = if file.has_no_data {
             None
         } else {
@@ -642,7 +717,6 @@ fn read_header(f: &mut Fields, memory: &mut ListMemory) -> Result<SevenZIndex> {
         if place.is_none() && !file.has_no_data {
             return wrong_header();
         }
-        let is_dir = file.has_no_data && !file.is_empty_file;
         let mut e = Entry::new(
             name,
             if is_dir {
@@ -654,8 +728,11 @@ fn read_header(f: &mut Fields, memory: &mut ListMemory) -> Result<SevenZIndex> {
         if let Some(a) = file.attributes {
             if a & 0x8000 != 0 {
                 e.set_unix_mode(a >> 16);
-            } else if a & 0x400 != 0 && !is_dir {
-                e.kind = EntryKind::Symlink;
+            } else {
+                e.set_attributes(a);
+                if a & 0x400 != 0 && !is_dir {
+                    e.kind = EntryKind::Symlink;
+                }
             }
         }
         if file.is_deletion {
@@ -663,6 +740,7 @@ fn read_header(f: &mut Fields, memory: &mut ListMemory) -> Result<SevenZIndex> {
             e.kind = EntryKind::Other;
         }
         e.modified = file.modified.and_then(windows_time);
+        e.created = file.created.and_then(windows_time);
         if let Some(p) = place {
             e.size = Some(p.size);
             let folder = &folders[p.folder];
@@ -692,6 +770,16 @@ impl SevenZIndex {
     pub(crate) fn entries(&self) -> impl Iterator<Item = &Entry> {
         self.entries.iter().map(|e| &e.entry)
     }
+
+    /// The encrypted entry for which the least data has to be unpacked.
+    pub(crate) fn easiest_encrypted(&self) -> Option<usize> {
+        let entries = self.entries.iter().enumerate();
+        entries
+            .filter(|(_, e)| e.entry.encrypted)
+            .filter_map(|(i, e)| Some((i, e.place?)))
+            .min_by_key(|(_, p)| (proves_little(p.size), p.start.saturating_add(p.size)))
+            .map(|(i, _)| i)
+    }
 }
 
 /// The unpacked data of a folder.
@@ -699,6 +787,8 @@ struct OpenFolder {
     index: usize,
     data: DynRead,
     pos: u64,
+    /// Whether errors can come from a wrong password.
+    is_unsure: bool,
 }
 
 pub(crate) struct SevenZCursor {
@@ -729,51 +819,69 @@ impl SevenZCursor {
         }
     }
 
-    fn read_file(&mut self, out: &mut [u8]) -> Result<usize> {
+    /// Opens the data that has the current entry, if that has any.
+    fn open(&mut self) -> Result<Option<(Place, &mut OpenFolder)>> {
         let index = self.index.clone();
-        let Some(e) = self.next.checked_sub(1).and_then(|i| index.entries.get(i)) else {
-            return Ok(0);
+        let entry = self.next.checked_sub(1).and_then(|i| index.entries.get(i));
+        let Some(place) = entry.and_then(|e| e.place) else {
+            return Ok(None);
         };
-        let Some(place) = e.place else {
-            return Ok(0);
-        };
-        if e.entry.encrypted {
-            return Err(Error::Encrypted);
-        }
         // A folder is only opened, and files in it are only skipped, when this is necessary.
-        let folder = match &mut self.folder {
-            Some(f) if f.index == place.folder => f,
-            f => {
-                let folder = &index.folders[place.folder];
-                let data = Box::new(
-                    self.budget
-                        .limit(folder.open(&self.source, self.max_memory)?),
-                );
-                f.insert(OpenFolder {
-                    index: place.folder,
-                    data,
-                    pos: 0,
-                })
-            }
-        };
-        let file = match &mut self.file {
-            Some(f) => f,
-            f => {
-                // After an error, `pos` would be wrong.
-                let behind = place
-                    .start
-                    .checked_sub(folder.pos)
-                    .ok_or(crate::error::EARLY_END)?;
-                folder.pos = u64::MAX;
-                skip(&mut folder.data, behind)?;
-                folder.pos = place.start;
-                f.insert(Checked::new(place.size, place.crc.map(Expected::Crc32)))
-            }
-        };
-        let n = file.read(&mut folder.data, out)?;
-        folder.pos += n as u64;
-        Ok(n)
+        if self.folder.as_ref().is_none_or(|f| f.index != place.folder) {
+            let folder = &index.folders[place.folder];
+            let is_unsure = folder.is_unsure(&self.source)?;
+            let data = folder.open(&self.source, self.max_memory).map_err(|e| {
+                if is_unsure {
+                    e.or_wrong_password_at_start()
+                } else {
+                    e
+                }
+            })?;
+            self.folder = Some(OpenFolder {
+                index: place.folder,
+                data: Box::new(self.budget.limit(data)),
+                pos: 0,
+                is_unsure,
+            });
+        }
+        Ok(self.folder.as_mut().map(|f| (place, f)))
     }
+
+    fn read_file(&mut self, out: &mut [u8]) -> Result<usize> {
+        let mut file = self.file.take();
+        let Some((place, folder)) = self.open()? else {
+            return Ok(0);
+        };
+        let result = read_from(folder, place, &mut file, out);
+        let is_unsure = folder.is_unsure;
+        self.file = file;
+        result.map_err(|e| if is_unsure { e.or_wrong_password() } else { e })
+    }
+}
+
+fn read_from(
+    folder: &mut OpenFolder,
+    place: Place,
+    file: &mut Option<Checked>,
+    out: &mut [u8],
+) -> Result<usize> {
+    let file = match file {
+        Some(f) => f,
+        f => {
+            // After an error, `pos` would be wrong.
+            let behind = place
+                .start
+                .checked_sub(folder.pos)
+                .ok_or(crate::error::EARLY_END)?;
+            folder.pos = u64::MAX;
+            skip(&mut folder.data, behind)?;
+            folder.pos = place.start;
+            f.insert(Checked::new(place.size, place.crc.map(Expected::Crc32)))
+        }
+    };
+    let n = file.read(&mut folder.data, out)?;
+    folder.pos += n as u64;
+    Ok(n)
 }
 
 impl Cursor for SevenZCursor {
@@ -791,5 +899,8 @@ impl Cursor for SevenZCursor {
 
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         Ok(self.read_file(out)?)
+    }
+    fn open_encrypted(&mut self) -> Result<bool> {
+        Ok(self.open()?.is_none_or(|(_, folder)| !folder.is_unsure))
     }
 }

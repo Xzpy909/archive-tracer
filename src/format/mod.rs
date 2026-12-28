@@ -31,6 +31,22 @@ pub(crate) trait Cursor: Send {
         }
         self.next()
     }
+
+    /// Makes the data of the current entry ready, and returns whether it is certain that the
+    /// password is right. If it is not, reading the data can show that it is wrong.
+    fn open_encrypted(&mut self) -> Result<bool> {
+        Ok(true)
+    }
+}
+
+/// Decides what to do with an error in the list of entries. If the archive is only damaged, those
+/// before it are still of use. Then this returns the error, to tell it later.
+pub(crate) fn damage<T>(result: Result<()>, entries: &[T]) -> Result<Option<Error>> {
+    match result {
+        Ok(()) => Ok(None),
+        Err(e) if e.is_damage() && !entries.is_empty() => Ok(Some(e)),
+        Err(e) => Err(e),
+    }
 }
 
 /// Reads the data of an entry whose size is known, and checks its checksum at the end.
@@ -43,7 +59,15 @@ impl Checked {
     pub(crate) fn new(size: u64, expected: Option<Expected>) -> Self {
         Checked {
             left: size,
-            verifier: Verifier::new(expected),
+            verifier: Verifier::new(expected, None),
+        }
+    }
+
+    /// With a key for the checksum, if there is one.
+    pub(crate) fn with_key(size: u64, expected: Option<Expected>, key: Option<[u8; 32]>) -> Self {
+        Checked {
+            left: size,
+            verifier: Verifier::new(expected, key),
         }
     }
 
@@ -68,6 +92,12 @@ impl Checked {
     }
 }
 
+/// Whether a file is so small that a wrong password could give the right data by accident. In an
+/// empty one, the checksum is even right with any password.
+pub(crate) fn proves_little(size: u64) -> bool {
+    size < 8
+}
+
 /// Reads fields of a header from memory.
 #[derive(Clone)]
 pub(crate) struct Fields<'a>(pub(crate) &'a [u8]);
@@ -82,7 +112,7 @@ impl<'a> Fields<'a> {
         Ok(now)
     }
 
-    fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
+    pub(crate) fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
         Ok(self.bytes(N)?.try_into().expect("the slice has this size"))
     }
 
@@ -103,8 +133,7 @@ impl<'a> Fields<'a> {
     }
 }
 
-/// Names that are not UTF-8 are mostly in an older encoding. Which one is not known, but this way
-/// different names stay different.
+/// Text that should be UTF-8. If it is not, different names stay different this way.
 pub(crate) fn text(bytes: &[u8]) -> String {
     match std::str::from_utf8(bytes) {
         Ok(s) => s.to_owned(),

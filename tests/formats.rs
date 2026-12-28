@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::time::{Duration, SystemTime};
 
-const FULL: [(&str, Format); 22] = [
+const FULL: [(&str, Format); 33] = [
     ("info-zip.zip", Format::Zip),
     ("deflate64.zip", Format::Zip),
     ("bzip2.zip", Format::Zip),
@@ -30,6 +30,17 @@ const FULL: [(&str, Format); 22] = [
     ("rar4-itanium.rar", Format::Rar),
     ("rar5.rar", Format::Rar),
     ("rar5-solid.rar", Format::Rar),
+    ("encrypted-old.zip", Format::Zip),
+    ("encrypted-old-lzma.zip", Format::Zip),
+    ("encrypted-aes128.zip", Format::Zip),
+    ("encrypted-aes256.zip", Format::Zip),
+    ("encrypted.7z", Format::SevenZ),
+    ("encrypted-list.7z", Format::SevenZ),
+    ("encrypted-bcj2.7z", Format::SevenZ),
+    ("rar4-encrypted.rar", Format::Rar),
+    ("rar4-encrypted-list.rar", Format::Rar),
+    ("rar5-encrypted.rar", Format::Rar),
+    ("rar5-encrypted-list.rar", Format::Rar),
 ];
 
 fn files() -> BTreeMap<String, Vec<u8>> {
@@ -43,7 +54,7 @@ fn files() -> BTreeMap<String, Vec<u8>> {
 fn walk_over_everything() {
     let time = SystemTime::UNIX_EPOCH + Duration::from_secs(common::TIME);
     for (name, format) in FULL {
-        let mut archive = Archive::open(common::data(name)).unwrap();
+        let mut archive = common::open(name);
         assert_eq!(archive.format(), format, "{name}");
         let mut left = files();
         let mut link = None;
@@ -85,7 +96,7 @@ fn walk_over_everything() {
 #[test]
 fn read_single_entries() {
     for (name, _) in FULL {
-        let mut archive = Archive::open(common::data(name)).unwrap();
+        let mut archive = common::open(name);
         let entries = archive.entries().unwrap().to_vec();
         for (i, e) in entries
             .iter()
@@ -110,7 +121,7 @@ fn read_single_entries() {
 fn skip_data() {
     for (name, _) in FULL {
         for start in 0..2 {
-            let mut walk = Archive::open(common::data(name)).unwrap().walk().unwrap();
+            let mut walk = common::open(name).walk().unwrap();
             let mut n = start;
             while let Some(e) = walk.next_entry().unwrap() {
                 let expected = files().remove(&e.path);
@@ -131,7 +142,7 @@ fn single_files() {
         ("calypso.txt.gz", "calypso.txt", Format::Gzip),
         ("program.bin.xz", "program.bin", Format::Xz),
     ] {
-        let mut archive = Archive::open(common::data(name)).unwrap();
+        let mut archive = common::open(name);
         assert_eq!(archive.format(), format);
         let entries = archive.entries().unwrap();
         assert_eq!(
@@ -193,7 +204,7 @@ fn extract_everything() {
     let base = std::env::temp_dir().join(format!("archive-tracer-formats-{}", std::process::id()));
     for (name, _) in FULL {
         let folder = base.join(name);
-        let archive = Archive::open(common::data(name)).unwrap();
+        let archive = common::open(name);
         let report = archive
             .extract(&folder, &ExtractOptions::default())
             .unwrap();
