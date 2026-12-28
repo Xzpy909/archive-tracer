@@ -5,6 +5,8 @@ A Rust library that reads common archive formats, such as ZIP, tar, 7z and RAR, 
 ## Status
  
 All formats below can be read, and ZIP can be written. The interface can still change.
+[CHANGELOG.md](CHANGELOG.md) has the changes of each version, and a program can read the version that
+it uses from `archive_tracer::VERSION`.
 
 ```rust
 use archive_tracer::{Archive, ExtractOptions, FileOptions, Profile, ZipWriter};
