@@ -9,7 +9,7 @@ readme = "README.md"
 publish = false
 
 [dependencies]
-extract-tracer = { git = "https://github.com/Xzpy909/extract-tracer" }
+extract-tracer = { git = "https://github.com/Xzpy909/extract-tracer", branch = "claude/safe-extraction" }
 
 [lints.rust]
 missing_docs = "warn"
