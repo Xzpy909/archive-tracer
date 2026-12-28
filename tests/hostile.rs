@@ -1,6 +1,10 @@
 //! Archives that try to write outside of the folder, or to use up all space.
 
-use archive_tracer::{Archive, Error, ExtractOptions, FileOptions, Limits, SkipReason, ZipWriter};
+mod common;
+
+use archive_tracer::{
+    Archive, Error, ExtractOptions, FileOptions, Limits, SkipReason, Stop, ZipWriter,
+};
 use std::fs;
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
@@ -76,9 +80,13 @@ impl Tar {
         self.add(b'1', path, target, b"")
     }
 
-    fn open(mut self) -> Archive {
+    fn open(self) -> Archive {
+        self.open_with(Limits::default())
+    }
+
+    fn open_with(mut self, limits: Limits) -> Archive {
         self.0.extend([0; 1024]);
-        Archive::from_reader(Cursor::new(self.0), Limits::default()).unwrap()
+        Archive::from_reader(Cursor::new(self.0), limits).unwrap()
     }
 
     fn extract(self, to: &Path) -> archive_tracer::Result<Vec<(String, SkipReason)>> {
@@ -242,17 +250,124 @@ fn enormous_files() {
     ));
 }
 
+fn pax(records: &[(&str, &str)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (key, value) in records {
+        // The length counts itself.
+        let rest = key.len() + value.len() + 3;
+        let mut len = rest + 1;
+        while len != rest + len.to_string().len() {
+            len += 1;
+        }
+        writeln!(out, "{len} {key}={value}").unwrap();
+    }
+    out
+}
+
+/// One header can give a name to all entries, which must not use up the memory.
+#[test]
+fn long_names_for_all() {
+    let tar = |len: usize, count| {
+        let mut tar = Tar::default().add(b'g', "pax", "", &pax(&[("path", &"x".repeat(len))]));
+        for _ in 0..count {
+            tar = tar.file("a", "");
+        }
+        let mut limits = Limits::default();
+        limits.max_list_memory = 1 << 26;
+        tar.open_with(limits)
+    };
+    assert_eq!(tar(60_000, 100).entries().unwrap().len(), 100);
+    for mut archive in [tar(60_000, 3000), tar(70_000, 1)] {
+        assert!(matches!(archive.entries(), Err(Error::LimitExceeded(_))));
+    }
+}
+
+/// A list that says it has more files than there is memory for.
+#[test]
+fn enormous_lists() {
+    fn crc(data: &[u8]) -> u32 {
+        !data.iter().fold(!0u32, |c, b| {
+            (0..8).fold(c ^ *b as u32, |c, _| {
+                (c >> 1) ^ (0xEDB8_8320 & (c & 1).wrapping_neg())
+            })
+        })
+    }
+    let number = |n: usize| [&[0xFF][..], &(n as u64).to_le_bytes()].concat();
+    const SIZE: usize = 20_000_000;
+    // Only this many zeros, each of which could be a file.
+    let mut list = [&[1, 5][..], &number(SIZE)].concat();
+    list.resize(list.len() + SIZE, 0);
+    let mut start = Vec::new();
+    start.extend(0u64.to_le_bytes());
+    start.extend((list.len() as u64).to_le_bytes());
+    start.extend(crc(&list).to_le_bytes());
+    let mut file = b"7z\xBC\xAF\x27\x1C\0\x04".to_vec();
+    file.extend(crc(&start).to_le_bytes());
+    file.extend(start);
+    file.extend(list);
+    let mut limits = Limits::default();
+    limits.max_list_memory = 1 << 28;
+    let result = Archive::from_reader(Cursor::new(file), limits);
+    assert!(matches!(result.err(), Some(Error::LimitExceeded(_))));
+
+    // The other formats count too.
+    for name in [
+        "info-zip.zip",
+        "rar4.rar",
+        "rar5.rar",
+        "lzma2.7z",
+        "gnu.tar",
+    ] {
+        let mut limits = Limits::default();
+        limits.max_list_memory = 500;
+        let archive = Archive::open_with(common::data(name), limits);
+        let result = archive.and_then(|mut a| a.entries().map(<[_]>::len));
+        assert!(matches!(result, Err(Error::LimitExceeded(_))), "{name}");
+    }
+}
+
+/// Stopping also works while the way to an entry is unpacked.
+#[test]
+fn stop() {
+    let stop = Stop::default();
+    stop.stop();
+    let f = Folder::new("stop");
+    let archive = Archive::open(common::data("pax.tar.xz")).unwrap();
+    let options = ExtractOptions::default().stop(stop);
+    let report = archive.extract(f.out(), &options).unwrap();
+    assert!(report.stopped);
+    assert_eq!(report.files, 0);
+}
+
+/// What can be unpacked comes out of a damaged or cut off archive.
+#[test]
+fn the_rest_of_a_damaged_archive() {
+    let options = ExtractOptions::default().keep_going(true);
+    let mut zip = fs::read(common::data("info-zip.zip")).unwrap();
+    let at = zip.windows(11).position(|w| w == b"calypso.txt").unwrap();
+    zip[at + 2000] ^= 0xFF;
+    let f = Folder::new("damaged");
+    let archive = Archive::from_reader(Cursor::new(zip), Limits::default()).unwrap();
+    let report = archive.extract(f.out(), &options).unwrap();
+    assert_eq!(report.failed.len(), 1);
+    assert_eq!(report.failed[0].0, "Moonforge/calypso.txt");
+    assert_eq!(report.files, common::files().len() as u64 - 1);
+
+    let mut tar = Tar::default().file("a", "1").file("b", "2").0;
+    tar.truncate(1536);
+    let f = Folder::new("cut");
+    let archive = Archive::from_reader(Cursor::new(tar), Limits::default()).unwrap();
+    let report = archive.extract(f.out(), &options).unwrap();
+    assert_eq!((report.files, report.failed.len()), (1, 1));
+}
+
 /// The holes of a sparse file count, though they are not in the archive.
 #[test]
 fn enormous_holes() {
-    let mut pax = Vec::new();
-    for (k, v) in [
+    let pax = pax(&[
         ("GNU.sparse.size", "9000000000000"),
         ("GNU.sparse.map", "0,1"),
-    ] {
-        let line = format!(" {k}={v}\n");
-        write!(pax, "{}{line}", line.len() + 2).unwrap();
-    }
+    ]);
     let archive = Tar::default()
         .add(b'x', "pax", "", &pax)
         .file("holes", "1")

@@ -1,6 +1,7 @@
 //! Access to the file with the archive, and the limits for what comes out of it.
 
 use crate::error::{AFTER_ERROR, Error, Result};
+use extract_tracer::Stop;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -24,6 +25,10 @@ pub struct Limits {
     /// How much memory a single decoder may use. Archives say how much they need, which is up to
     /// 4 GiB in most formats. The default is 4 GiB, and memory is only used as data comes in.
     pub max_memory: u64,
+    /// How much memory the list of entries may use, roughly. For small archives,
+    /// [`max_ratio`](Self::max_ratio) makes this less, but never less than 64 MiB. The default is
+    /// 1 GiB, which is enough for a few million files.
+    pub max_list_memory: u64,
 }
 
 impl Default for Limits {
@@ -33,7 +38,37 @@ impl Default for Limits {
             max_ratio: Some(2000),
             free_size: 1 << 30,
             max_memory: 1 << 32,
+            max_list_memory: 1 << 30,
         }
+    }
+}
+
+/// How much memory the list of entries may still use.
+pub(crate) struct ListMemory(u64);
+
+impl ListMemory {
+    /// How much is fine for every archive.
+    const FREE: u64 = 1 << 26;
+
+    pub(crate) fn new(limits: &Limits, packed: u64) -> Self {
+        let by_ratio = match limits.max_ratio {
+            Some(r) => packed.saturating_mul(r).max(Self::FREE),
+            None => u64::MAX,
+        };
+        ListMemory(by_ratio.min(limits.max_list_memory))
+    }
+
+    /// Has to be called before the memory is used.
+    pub(crate) fn spend(&mut self, n: u64) -> Result<()> {
+        self.0 = self.0.checked_sub(n).ok_or(Error::LimitExceeded(
+            "the list of entries needs too much memory",
+        ))?;
+        Ok(())
+    }
+
+    /// For so many things of a type.
+    pub(crate) fn spend_for<T>(&mut self, n: usize) -> Result<()> {
+        self.spend((n as u64).saturating_mul(size_of::<T>() as u64))
     }
 }
 
@@ -98,6 +133,8 @@ impl<R: Read> Read for Limited<R> {
 pub(crate) struct Source {
     file: Arc<Mutex<Box<dyn ReadSeek>>>,
     pub(crate) len: u64,
+    /// Makes all reading fail.
+    pub(crate) stop: Option<Stop>,
 }
 
 impl Source {
@@ -106,6 +143,7 @@ impl Source {
         Ok(Source {
             file: Arc::new(Mutex::new(file)),
             len,
+            stop: None,
         })
     }
 
@@ -147,6 +185,9 @@ impl Read for Section {
         let n = (out.len() as u64).min(self.end - self.pos) as usize;
         if n == 0 {
             return Ok(0);
+        }
+        if self.source.stop.as_ref().is_some_and(Stop::is_stopped) {
+            return Err(io::Error::other("reading was stopped"));
         }
         // If another thread panicked while it had the file, only its position may be wrong.
         let mut file = self.source.file.lock().unwrap_or_else(|e| e.into_inner());

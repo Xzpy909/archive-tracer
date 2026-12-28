@@ -170,6 +170,67 @@ fn impossible_entries() {
             zip.add_file("a", &o.clone().size(size), &b"12"[..])
                 .is_err()
         );
+        assert!(read(zip.finish().unwrap().into_inner()).is_empty());
+        // Nobody says here that the file should be left out.
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new())).unwrap();
+        zip.start_file("a", &o.clone().size(size)).unwrap();
+        let _ = zip.write(b"12");
         assert!(zip.finish().is_err());
     }
+}
+
+/// Data that cannot be read to its end.
+struct Broken<'a>(&'a [u8]);
+
+impl Read for Broken<'_> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        match self.0.read(out)? {
+            0 => Err(std::io::Error::other("locked by another program")),
+            n => Ok(n),
+        }
+    }
+}
+
+#[test]
+fn files_that_cannot_be_read() {
+    let mut r = common::Random(3);
+    // Too much to hold it back until the file is complete.
+    let large: Vec<u8> = (0..2_000_000).map(|_| r.below(256) as u8).collect();
+    let o = FileOptions::default().profile(Profile::Fastest);
+    let path = std::env::temp_dir().join(format!("archive-tracer-broken-{}", std::process::id()));
+    for data in [&large[..], &large[..100]] {
+        for last in [&large[..300_000], b"small", b""] {
+            // In a file, the rest can be cut off. In other places, it has to stay.
+            let mut in_file = ZipWriter::create(&path).unwrap();
+            let mut in_memory = ZipWriter::new(Cursor::new(b"something else".to_vec())).unwrap();
+            fn fill<W: Write + Seek>(
+                zip: &mut ZipWriter<W>,
+                o: &FileOptions,
+                data: &[u8],
+                last: &[u8],
+            ) {
+                zip.add_file("first", o, &b"1"[..]).unwrap();
+                let error = zip.add_file("bad", o, Broken(data)).unwrap_err();
+                assert_eq!(error.to_string(), "locked by another program");
+                assert!(zip.discard_file().is_err());
+                zip.add_file("last", o, last).unwrap();
+                zip.add_file("also bad", o, Broken(data)).unwrap_err();
+                // The path is free again.
+                zip.add_file("bad", o, &b"2"[..]).unwrap();
+            }
+            fill(&mut in_file, &o, data, last);
+            fill(&mut in_memory, &o, data, last);
+            in_file.finish().unwrap();
+            let file = std::fs::read(&path).unwrap();
+            assert!(file.len() < last.len() + 1000);
+            for zip in [file, in_memory.finish().unwrap().into_inner()] {
+                // The end of the archive is the end of the file.
+                assert_eq!(zip[zip.len() - 22..][..4], *b"PK\x05\x06");
+                let files: Vec<_> = read(zip).into_iter().map(|(e, d)| (e.path, d)).collect();
+                let expected = [("first", &b"1"[..]), ("last", last), ("bad", b"2")];
+                assert!(files == expected.map(|(p, d)| (p.to_owned(), d.to_vec())));
+            }
+        }
+    }
+    std::fs::remove_file(path).unwrap();
 }

@@ -62,6 +62,12 @@ impl Entry {
         }
     }
 
+    /// How much memory this needs in a list.
+    pub(crate) fn memory(&self) -> u64 {
+        let link = self.link_target.as_ref().map_or(0, String::len);
+        (size_of::<Self>() + self.path.len() + link) as u64
+    }
+
     /// Whether this is a folder.
     pub fn is_dir(&self) -> bool {
         self.kind == EntryKind::Directory

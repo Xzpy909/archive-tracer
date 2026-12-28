@@ -8,7 +8,8 @@ use crate::format::single::SingleCursor;
 use crate::format::tar::{self, TarCursor, TarSource};
 use crate::format::zip::{self, ZipCursor, ZipEntry};
 use crate::format::{Cursor, DynRead};
-use crate::source::{Budget, Limits, Source};
+use crate::source::{Budget, Limits, ListMemory, Source};
+use extract_tracer::Stop;
 use std::fs::File;
 use std::io::{self, Read, Seek};
 use std::path::Path;
@@ -96,11 +97,16 @@ impl Archive {
         let mut start = Vec::new();
         source.section(0, 1024).read_to_end(&mut start)?;
         let mut index = Index::None;
+        let mut memory = ListMemory::new(&limits, source.len);
         let format = if start.starts_with(&sevenz::MAGIC) {
-            index = Index::SevenZ(Arc::new(sevenz::read_index(&source, limits.max_memory)?));
+            index = Index::SevenZ(Arc::new(sevenz::read_index(
+                &source,
+                limits.max_memory,
+                &mut memory,
+            )?));
             Format::SevenZ
         } else if start.starts_with(&rar::MAGIC5) || start.starts_with(&rar::MAGIC4) {
-            index = Index::Rar(Arc::new(rar::read_index(&source)?));
+            index = Index::Rar(Arc::new(rar::read_index(&source, &mut memory)?));
             Format::Rar
         } else if start.starts_with(&[0x1F, 0x8B]) {
             if contains_tar(Gzip::new(source.section(0, source.len))?.0)? {
@@ -123,7 +129,7 @@ impl Archive {
             .any(|m| start.starts_with(&m.to_le_bytes()))
             || zip::has_end(&source)
         {
-            index = Index::Zip(Arc::new(zip::read_index(&source)?));
+            index = Index::Zip(Arc::new(zip::read_index(&source, &mut memory)?));
             Format::Zip
         } else {
             return Err(Error::UnknownFormat);
@@ -159,7 +165,9 @@ impl Archive {
             None => {
                 let mut walk = self.walk()?;
                 let mut entries = Vec::new();
+                let mut memory = ListMemory::new(&self.limits, self.source.len);
                 while let Some(e) = walk.next_entry()? {
+                    memory.spend(e.memory())?;
                     entries.push(e.clone());
                 }
                 entries
@@ -170,9 +178,15 @@ impl Archive {
 
     /// Goes over all entries and their data. This is the fastest way to read more than one entry.
     pub fn walk(&self) -> Result<Walk> {
+        self.walk_until(None)
+    }
+
+    /// Like `walk`, but can be stopped, also while it goes to the next entry.
+    pub(crate) fn walk_until(&self, stop: Option<Stop>) -> Result<Walk> {
         let budget = Budget::new(&self.limits, self.source.len);
         let max_memory = self.limits.max_memory;
-        let source = self.source.clone();
+        let mut source = self.source.clone();
+        source.stop = stop;
         let all = source.section(0, source.len);
         let cursor: Box<dyn Cursor> = match &self.index {
             Index::Zip(i) => Box::new(ZipCursor::new(source, i.clone(), budget, max_memory)),

@@ -10,7 +10,7 @@ use crate::codec::window::{Decoded, Window};
 use crate::codec::xz::Xz;
 use crate::entry::{Entry, EntryKind, dos_time, unix_time, windows_time};
 use crate::error::{Error, Result, corrupt, unsupported};
-use crate::source::{Budget, Source, read_vec};
+use crate::source::{Budget, ListMemory, Source, read_vec};
 use std::io::{self, Read};
 use std::sync::Arc;
 
@@ -134,7 +134,7 @@ fn find_end64(source: &Source, end: u64) -> Result<Option<(u64, [u8; 56])>> {
     corrupt("the end of the ZIP archive is not where it should be")
 }
 
-pub(crate) fn read_index(source: &Source) -> Result<Vec<ZipEntry>> {
+pub(crate) fn read_index(source: &Source, memory: &mut ListMemory) -> Result<Vec<ZipEntry>> {
     let d = find_directory(source)?;
     let mut input = Input::new(source.exact_section(d.start, d.size)?);
     let mut entries = Vec::new();
@@ -151,7 +151,11 @@ pub(crate) fn read_index(source: &Source) -> Result<Vec<ZipEntry>> {
         let mut rest = vec![0; len(28) + len(30) + len(32)];
         input.exact(&mut rest)?;
         let (name, rest) = rest.split_at(len(28));
-        entries.push(entry(&h, name, &rest[..len(30)], d.base)?);
+        let e = entry(&h, name, &rest[..len(30)], d.base)?;
+        // The list for the caller has it once more.
+        memory.spend_for::<ZipEntry>(1)?;
+        memory.spend(2 * e.entry.memory())?;
+        entries.push(e);
     }
     Ok(entries)
 }

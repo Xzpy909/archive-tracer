@@ -22,7 +22,8 @@ zip.add_file("notes.txt", &options, std::fs::File::open("notes.txt")?)?;
 zip.finish()?;
 ```
 
-`cargo doc --open` shows the rest. The library needs Rust 1.88, and no other libraries.
+`cargo doc --open` shows the rest. The library needs Rust 1.88. Its only other library is
+[extract-tracer](https://github.com/Xzpy909/extract-tracer), which writes the files when unpacking.
  
 ## Formats
  
@@ -50,6 +51,9 @@ allow using it to make a RAR compressor.
   official format, so that other programs can open them.
 - Archives larger than the memory of the computer.
 - Verify the checksums that archives contain.
+- When unpacking, a program can decide what happens to files that exist, go on after a damaged file,
+  show the progress, and stop.
+- A file that cannot be read to its end does not spoil a new ZIP. It is left out, and the rest goes on.
  
 ## Safety
  
@@ -58,7 +62,9 @@ Archives often come from strangers, so the library treats every file as untruste
 - Damaged archives give errors, and never a panic.
 - Files cannot be written outside the folder that you unpack to, whatever names or links the archive
   contains.
-- Limits on the unpacked size protect against small archives that grow enormously.
+- Limits on the unpacked size, and on the memory for the list of files, protect against small archives
+  that grow enormously.
+- A file that exists is only replaced when the new one is complete.
  
 ## Speed and unsafe code
  
