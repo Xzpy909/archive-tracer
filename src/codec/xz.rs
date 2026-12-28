@@ -145,7 +145,16 @@ impl<R: Read> Xz<R> {
                     return Ok(false);
                 }
                 if input.buf[input.pos] != 0 {
-                    break;
+                    input.ensure(MAGIC.len())?;
+                    if input.buf[input.pos..input.pos + MAGIC.len()] == MAGIC {
+                        break;
+                    }
+                    // Something else can follow, which is not of any use. But if there is another
+                    // stream in it, the data before that is damaged.
+                    if input.rest_has(&MAGIC)? {
+                        return corrupt("wrong data between the streams of an xz file");
+                    }
+                    return Ok(false);
                 }
                 if input.array::<4>()? != [0; 4] {
                     return corrupt("wrong padding in an xz file");

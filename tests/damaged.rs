@@ -38,7 +38,7 @@ fn fixtures() -> Vec<(String, Vec<u8>)> {
     let folder = std::fs::read_dir(common::data("")).unwrap();
     let files = folder
         .map(|f| f.unwrap().path())
-        .filter(|p| p.extension().unwrap() != "md");
+        .filter(|p| p.is_file() && p.extension().unwrap() != "md");
     let mut files: Vec<_> = files
         .map(|p| {
             (

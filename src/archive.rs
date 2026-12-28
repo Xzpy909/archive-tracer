@@ -11,10 +11,11 @@ use crate::format::zip::{self, ZipCursor, ZipEntry};
 use crate::format::{Cursor, DynRead};
 use crate::names::{NameEncoding, Names};
 use crate::source::{Budget, Limits, ListMemory, Source};
+use crate::volumes::{Joined, Missing, Volumes};
 use extract_tracer::Stop;
 use std::fs::File;
 use std::io::{self, Read, Seek};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -101,6 +102,12 @@ pub struct Archive {
     name: String,
     name_encoding: NameEncoding,
     to_utc: Option<Arc<ToUtc>>,
+    /// The files that this comes from, if they are known.
+    volumes: Vec<PathBuf>,
+    /// Whether this was cut into pieces without headers.
+    is_cut: bool,
+    /// Whether the first file of a split archive is missing.
+    has_no_start: bool,
 }
 
 /// Turns a local time into the exact one.
@@ -127,8 +134,17 @@ impl Archive {
     /// does not say whether the password is right, but [`check_password`](Self::check_password)
     /// does.
     pub fn open_with(path: impl AsRef<Path>, options: impl Into<OpenOptions>) -> Result<Self> {
-        let path = path.as_ref();
+        let volumes = Volumes::find(path.as_ref(), |last| {
+            let source = Source::new(Box::new(last))?;
+            // If this is not a ZIP archive, that will turn out later.
+            Ok(zip::volume_count(&source).unwrap_or(1))
+        });
+        let volumes = volumes.map_err(|e| match e {
+            Missing::File(name) => Error::MissingVolume(Some(name)),
+            Missing::Io(e) => Error::Io(e),
+        })?;
         // `Whiplash.txt.gz` contains `Whiplash.txt`.
+        let path = Path::new(&volumes.name);
         let is_packed = path
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("gz") || e.eq_ignore_ascii_case("xz"));
@@ -139,7 +155,32 @@ impl Archive {
         };
         let name = name.filter(|n| !n.is_empty());
         let name = name.map_or("data".into(), |n| n.to_string_lossy());
-        Self::read_from(File::open(path)?, options.into(), &name)
+        let mut source = match &volumes.paths[..] {
+            [path] => Source::new(Box::new(File::open(path)?))?,
+            paths => {
+                let (file, starts) = Joined::new(paths)?;
+                let mut source = Source::new(Box::new(file))?;
+                if !volumes.is_cut {
+                    source.volumes = Arc::new(starts);
+                }
+                source
+            }
+        };
+        source.missing = volumes.missing.as_deref().map(Arc::from);
+        let result = Self::read_from(source, options.into(), &name, volumes.is_cut);
+        let mut archive = match result {
+            // A single piece is nothing that can be recognized.
+            Err(Error::UnknownFormat) if volumes.is_cut && volumes.has_no_start => {
+                return Err(Error::MissingVolume(volumes.missing));
+            }
+            result => result?,
+        };
+        archive.volumes = volumes.paths;
+        if volumes.has_no_start && archive.format == Format::Rar {
+            archive.has_no_start = true;
+            archive.read_list()?;
+        }
+        Ok(archive)
     }
 
     /// Opens an archive from anything that can be read, such as an [`io::Cursor`]. The archive
@@ -148,16 +189,17 @@ impl Archive {
         reader: impl Read + Seek + Send + 'static,
         options: impl Into<OpenOptions>,
     ) -> Result<Self> {
-        Self::read_from(reader, options.into(), "data")
+        let source = Source::new(Box::new(reader))?;
+        Self::read_from(source, options.into(), "data", false)
     }
 
     fn read_from(
-        reader: impl Read + Seek + Send + 'static,
+        mut source: Source,
         options: OpenOptions,
         name: &str,
+        is_cut: bool,
     ) -> Result<Self> {
         let OpenOptions { limits, password } = options;
-        let mut source = Source::new(Box::new(reader))?;
         source.secret = password.map(|p| Arc::new(Secret::new(p)));
         let mut archive = Archive {
             format: find_format(&source, &limits)?,
@@ -167,6 +209,9 @@ impl Archive {
             name: name.to_owned(),
             name_encoding: NameEncoding::Auto,
             to_utc: None,
+            volumes: Vec::new(),
+            is_cut,
+            has_no_start: false,
         };
         archive.read_list()?;
         Ok(archive)
@@ -174,7 +219,20 @@ impl Archive {
 
     /// Reads the list of entries, if the format has one.
     fn read_list(&mut self) -> Result<()> {
-        self.list = match self.format {
+        let is_missing = |e: &Error| self.is_cut && e.is_early_end();
+        let mut list = self.read_index().map_err(|e| match e {
+            e if is_missing(&e) => self.source.missing_volume(),
+            e => e,
+        })?;
+        if self.has_no_start || list.damage.as_ref().is_some_and(is_missing) {
+            list.damage = Some(self.source.missing_volume());
+        }
+        self.list = list;
+        Ok(())
+    }
+
+    fn read_index(&self) -> Result<List> {
+        Ok(match self.format {
             Format::SevenZ => {
                 let mut memory = ListMemory::new(&self.limits, self.source.len);
                 // 7-Zip does the same with files without a name.
@@ -212,8 +270,7 @@ impl Archive {
                 }
             }
             _ => List::default(),
-        };
-        Ok(())
+        })
     }
 
     fn correct_times<'a>(&self, entries: impl Iterator<Item = &'a mut Entry>) {
@@ -275,6 +332,12 @@ impl Archive {
     /// [`Error::RatioExceeded`], this makes it possible to try again without a limit.
     pub fn set_limits(&mut self, limits: Limits) {
         self.limits = limits;
+    }
+
+    /// The files that the archive consists of, in their order. There is more than one if it is
+    /// split. This is empty if it was opened with [`from_reader`](Self::from_reader).
+    pub fn volumes(&self) -> &[PathBuf] {
+        &self.volumes
     }
 
     /// The kind of this archive.
@@ -373,6 +436,10 @@ impl Archive {
                     Err(e) => break Err(e),
                 }
             };
+            let result = result.map_err(|e| match e {
+                e if self.is_cut && e.is_early_end() => self.source.missing_volume(),
+                e => e,
+            });
             self.list.damage = crate::format::damage(result, &entries)?;
             self.list.entries = Some(entries);
         }

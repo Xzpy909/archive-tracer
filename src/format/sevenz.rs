@@ -13,7 +13,7 @@ use crate::codec::window::{Decoded, Window};
 use crate::crypto::aes::Cbc;
 use crate::crypto::sevenz::Properties as AesProperties;
 use crate::entry::{Entry, EntryKind, windows_time};
-use crate::error::{Error, Result, corrupt, unsupported};
+use crate::error::{EARLY_END_7Z, Error, Result, corrupt, unsupported};
 use crate::source::{Budget, ListMemory, Source, read_vec, skip};
 use std::io::{self, Read};
 use std::sync::Arc;
@@ -616,7 +616,8 @@ pub(crate) fn read_index(
     }
     let start = offset.checked_add(START).ok_or(crate::error::EARLY_END)?;
     memory.spend(size)?;
-    let mut header = read_vec(source.exact_section(start, size)?, size)?;
+    let header = source.exact_section(start, size);
+    let mut header = read_vec(header.map_err(|_| EARLY_END_7Z)?, size)?;
     if crc32(0, &header) != crc {
         return corrupt("wrong checksum of the 7z header");
     }

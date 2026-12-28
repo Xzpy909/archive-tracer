@@ -15,6 +15,9 @@ pub enum Error {
     Corrupt(&'static str),
     /// The data was unpacked, but its checksum is not the one stored in the archive.
     Checksum,
+    /// The archive is split into several files, and one of them is missing. This has its name, if
+    /// that is known. If several are missing, there can be more after it.
+    MissingVolume(Option<String>),
     /// The archive uses a feature that this library does not have.
     Unsupported(String),
     /// The data, or the list of entries, is encrypted, and there is no password. See
@@ -45,6 +48,7 @@ impl Error {
             Error::UnknownFormat => Error::UnknownFormat,
             Error::Corrupt(what) => Error::Corrupt(what),
             Error::Checksum => Error::Checksum,
+            Error::MissingVolume(name) => Error::MissingVolume(name.clone()),
             Error::Unsupported(what) => Error::Unsupported(what.clone()),
             Error::Encrypted => Error::Encrypted,
             Error::WrongPassword => Error::WrongPassword,
@@ -55,9 +59,17 @@ impl Error {
         }
     }
 
-    /// Whether this says that the archive is damaged.
+    /// Whether this says that the archive is damaged or not complete.
     pub(crate) fn is_damage(&self) -> bool {
-        matches!(self, Error::Corrupt(_) | Error::Checksum)
+        matches!(
+            self,
+            Error::Corrupt(_) | Error::Checksum | Error::MissingVolume(_)
+        )
+    }
+
+    /// Whether this can come from an archive whose end is missing.
+    pub(crate) fn is_early_end(&self) -> bool {
+        matches!(self, Error::Corrupt(what) if [END, NO_LIST, NO_ZIP_END].contains(what))
     }
 
     /// For an error in data that was decrypted with a password that may be wrong.
@@ -87,6 +99,10 @@ impl fmt::Display for Error {
             Error::UnknownFormat => f.write_str("not an archive of a known format"),
             Error::Corrupt(what) => write!(f, "the archive is damaged: {what}"),
             Error::Checksum => f.write_str("the archive is damaged: wrong checksum"),
+            Error::MissingVolume(Some(name)) => {
+                write!(f, "a part of the archive is missing: {name}")
+            }
+            Error::MissingVolume(None) => f.write_str("a part of the archive is missing"),
             Error::Unsupported(what) => write!(f, "not supported: {what}"),
             Error::Encrypted => f.write_str("the data is encrypted, and needs a password"),
             Error::WrongPassword => f.write_str("wrong password"),
@@ -131,7 +147,14 @@ impl From<Error> for io::Error {
     }
 }
 
-pub(crate) const EARLY_END: Error = Error::Corrupt("it ends too early");
+const END: &str = "it ends too early";
+const NO_LIST: &str = "the end with the list of files is missing";
+const NO_ZIP_END: &str = "a ZIP archive without an end";
+
+pub(crate) const EARLY_END: Error = Error::Corrupt(END);
+/// 7z has its list at the end. Without it, nothing is known about the files.
+pub(crate) const EARLY_END_7Z: Error = Error::Corrupt(NO_LIST);
+pub(crate) const EARLY_END_ZIP: Error = Error::Corrupt(NO_ZIP_END);
 
 /// For everything that comes after an error in the same packed data.
 pub(crate) const AFTER_ERROR: Error = Error::Corrupt("the data before this could not be unpacked");

@@ -10,9 +10,10 @@ use crate::codec::window::{Decoded, Window};
 use crate::codec::xz::Xz;
 use crate::crypto::zip::{ZipAes, ZipCrypto};
 use crate::entry::{Entry, EntryKind, dos_time, unix_time, windows_time};
-use crate::error::{Error, Result, corrupt, unsupported};
+use crate::error::{EARLY_END_ZIP, Error, Result, corrupt, unsupported};
 use crate::names::Names;
 use crate::source::{Budget, ListMemory, Source, read_vec};
+use std::collections::HashSet;
 use std::io::{self, Read};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -20,6 +21,8 @@ use std::time::SystemTime;
 pub(crate) const LOCAL: u32 = 0x0403_4B50;
 pub(crate) const CENTRAL: u32 = 0x0201_4B50;
 pub(crate) const END: u32 = 0x0605_4B50;
+/// Can be in front of the sizes behind the data of an entry.
+const SIZES: u32 = 0x0807_4B50;
 pub(crate) const END64: u32 = 0x0606_4B50;
 pub(crate) const END64_LOCATOR: u32 = 0x0706_4B50;
 
@@ -56,6 +59,8 @@ struct Directory {
     count: u64,
     /// How many bytes are in the file before the archive starts.
     base: u64,
+    /// Whether the archive has several files. Then `base` is 0.
+    is_split: bool,
 }
 
 /// Whether there is an end of an archive, for files that start with something else.
@@ -63,7 +68,8 @@ pub(crate) fn has_end(source: &Source) -> bool {
     find_directory(source).is_ok()
 }
 
-fn find_directory(source: &Source) -> Result<Directory> {
+/// The last header of an archive, and where it is.
+fn find_end(source: &Source) -> Result<(u64, [u8; 22])> {
     const SIZE: usize = 22;
     // A comment can follow the last header, and could contain what looks like a header.
     let len = source.len.min((SIZE + 0xFFFF) as u64);
@@ -83,66 +89,108 @@ fn find_directory(source: &Source) -> Result<Directory> {
             }
         }
     }
-    let Some(i) = place else {
-        return corrupt("a ZIP archive without an end");
-    };
-    let mut f = Fields(&tail[i + 4..]);
-    let disks = (f.u16()?, f.u16()?);
+    let i = place.ok_or(EARLY_END_ZIP)?;
+    let header = tail[i..i + SIZE].try_into().expect("22 bytes");
+    Ok((tail_start + i as u64, header))
+}
+
+/// How many files the archive is split into, from the last one of them.
+pub(crate) fn volume_count(source: &Source) -> Result<usize> {
+    let (end, h) = find_end(source)?;
+    let mut last = u16::from_le_bytes([h[4], h[5]]) as u32;
+    if last == 0xFFFF
+        && let Some(l) = find_locator(source, end)?
+    {
+        last = u32::from_le_bytes([l[16], l[17], l[18], l[19]]).saturating_sub(1);
+    }
+    Ok(last as usize + 1)
+}
+
+fn find_directory(source: &Source) -> Result<Directory> {
+    let (end, h) = find_end(source)?;
+    let mut f = Fields(&h[4..]);
+    let mut disks = (f.u16()? as u32, f.u16()? as u32);
     let (_, mut count) = (f.u16()?, f.u16()? as u64);
     let mut size = f.u32()? as u64;
     let mut offset = f.u32()? as u64;
-    let end = tail_start + i as u64;
     let mut directory_end = end;
-
-    let mut split = disks != (0, 0) && disks != (0xFFFF, 0xFFFF);
-    if (count == 0xFFFF || size == 0xFFFF_FFFF || offset == 0xFFFF_FFFF)
+    if (count == 0xFFFF
+        || size == 0xFFFF_FFFF
+        || offset == 0xFFFF_FFFF
+        || disks.0 == 0xFFFF
+        || disks.1 == 0xFFFF)
         && let Some((at, h)) = find_end64(source, end)?
     {
         let mut f = Fields(&h[16..]);
-        split = (f.u32()?, f.u32()?) != (0, 0);
+        disks = (f.u32()?, f.u32()?);
         f.bytes(8)?;
         count = f.u64()?;
         size = f.u64()?;
         offset = f.u64()?;
         directory_end = at;
+    } else if disks == (0xFFFF, 0xFFFF) {
+        disks = (0, 0);
     }
-    if split {
-        return unsupported("ZIP archives in several files");
+    let is_there = |at| size == 0 || source.array(at).is_ok_and(|b| b == CENTRAL.to_le_bytes());
+    if disks != (0, 0) {
+        // All places are in one of several files.
+        let start = place_in(source, disks.1, offset)?;
+        if !is_there(start) {
+            return corrupt("the list of entries is not where it should be");
+        }
+        return Ok(Directory {
+            start,
+            size,
+            count,
+            base: 0,
+            is_split: true,
+        });
     }
     let Some(start) = directory_end.checked_sub(size) else {
         return corrupt("wrong size of the list of entries");
     };
-    let is_there = |at| size == 0 || source.array(at).is_ok_and(|b| b == CENTRAL.to_le_bytes());
-    if start >= offset && is_there(start) {
-        Ok(Directory {
-            start,
-            size,
-            count,
-            base: start - offset,
-        })
+    let (start, base) = if start >= offset && is_there(start) {
+        (start, start - offset)
     } else if is_there(offset) {
-        Ok(Directory {
-            start: offset,
-            size,
-            count,
-            base: 0,
-        })
+        (offset, 0)
     } else {
-        corrupt("the list of entries is not where it should be")
-    }
+        return corrupt("the list of entries is not where it should be");
+    };
+    Ok(Directory {
+        start,
+        size,
+        count,
+        base,
+        is_split: false,
+    })
+}
+
+/// Where something is in all files together, if it is at `offset` in one of them.
+fn place_in(source: &Source, disk: u32, offset: u64) -> Result<u64> {
+    let start = source.volumes.get(disk as usize);
+    let start = start.ok_or_else(|| source.missing_volume())?;
+    let place = start.checked_add(offset);
+    place.ok_or(Error::Corrupt("impossible place of an entry"))
+}
+
+/// Finds what says where the end header with 64 bit numbers is.
+fn find_locator(source: &Source, end: u64) -> Result<Option<[u8; 20]>> {
+    let Some(at) = end.checked_sub(20) else {
+        return Ok(None);
+    };
+    let locator = source.array::<20>(at)?;
+    Ok(Some(locator).filter(|l| l[..4] == END64_LOCATOR.to_le_bytes()))
 }
 
 /// Finds the end header with 64 bit numbers, which has its place before the normal one.
 fn find_end64(source: &Source, end: u64) -> Result<Option<(u64, [u8; 56])>> {
-    let Some(locator_at) = end.checked_sub(20) else {
+    let Some(locator) = find_locator(source, end)? else {
         return Ok(None);
     };
-    let locator = source.array::<20>(locator_at)?;
-    if locator[..4] != END64_LOCATOR.to_le_bytes() {
-        return Ok(None);
-    }
-    let offset = u64::from_le_bytes(locator[8..16].try_into().expect("8 bytes"));
-    for at in [Some(offset), locator_at.checked_sub(56)]
+    let mut f = Fields(&locator[4..]);
+    let (disk, offset) = (f.u32()?, f.u64()?);
+    let start = source.volumes.get(disk as usize).copied().unwrap_or(0);
+    for at in [start.checked_add(offset), end.checked_sub(20 + 56)]
         .into_iter()
         .flatten()
     {
@@ -156,17 +204,211 @@ fn find_end64(source: &Source, end: u64) -> Result<Option<(u64, [u8; 56])>> {
     corrupt("the end of the ZIP archive is not where it should be")
 }
 
-/// Reads the list of entries. If only a part of it can be read, this also returns why.
+/// Reads the list of entries. If it is damaged, this finds the entries without it, as far as
+/// possible, and also returns the error.
 pub(crate) fn read_index(
     source: &Source,
     memory: &mut ListMemory,
     names: &mut Names,
 ) -> Result<(Vec<ZipEntry>, Option<Error>)> {
-    let d = find_directory(source)?;
     let mut entries = Vec::new();
-    let result = read_entries(source, &d, memory, names, &mut entries);
+    let directory = find_directory(source);
+    // In front of the archive, there can be another one inside of a program.
+    let start = directory.as_ref().map_or(0, |d| d.base);
+    let result = directory.and_then(|d| read_entries(source, &d, memory, names, &mut entries));
+    if let Err(Error::Corrupt(_)) = result {
+        find_entries(source, start, memory, names, &mut entries)?;
+    }
     let damage = super::damage(result, &entries)?;
     Ok((entries, damage))
+}
+
+/// Finds the entries that are not in the list by the headers in front of their data.
+fn find_entries(
+    source: &Source,
+    start: u64,
+    memory: &mut ListMemory,
+    names: &mut Names,
+    entries: &mut Vec<ZipEntry>,
+) -> Result<()> {
+    let known: HashSet<u64> = entries.iter().map(|e| e.start).collect();
+    let mut pos = start;
+    while let Some((at, signature)) = find(source, pos, |b| {
+        b.starts_with(&LOCAL.to_le_bytes()) || b.starts_with(&CENTRAL.to_le_bytes())
+    })? {
+        // Behind the first header of the list, there are no more entries. But what looks like it
+        // can also be in damaged data, so this only believes it where an entry ended.
+        if signature == CENTRAL && at == pos {
+            break;
+        }
+        if signature == CENTRAL {
+            pos = at + 4;
+            continue;
+        }
+        let (e, end) = local_entry(source, at, names)?;
+        pos = end;
+        if let Some(e) = e.filter(|_| !known.contains(&at)) {
+            spend(memory, &e)?;
+            entries.push(e);
+        }
+    }
+    Ok(())
+}
+
+/// Reads the header in front of the data of an entry. Returns where to go on, and the entry if this
+/// is one.
+fn local_entry(source: &Source, at: u64, names: &mut Names) -> Result<(Option<ZipEntry>, u64)> {
+    // Only what was looked at is skipped, so that this does not read the same data again and again.
+    let not_here = Ok((None, at + 4));
+    let mut header = Vec::new();
+    source.section(at, 30).read_to_end(&mut header)?;
+    if header.len() < 30 {
+        return not_here;
+    }
+    let len = |at: usize| u16::from_le_bytes([header[at], header[at + 1]]) as usize;
+    let mut name = vec![0; len(26)];
+    let mut from = source.section(at + 30, name.len() as u64);
+    // No name has such characters, but every signature does.
+    for piece in name.chunks_mut(256) {
+        match from.read_exact(piece) {
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return not_here,
+            result => result?,
+        }
+        if piece.iter().any(|b| *b < b' ') {
+            return not_here;
+        }
+    }
+    let mut extra = Vec::new();
+    let extra_at = at + 30 + name.len() as u64;
+    let data = extra_at + len(28) as u64;
+    source
+        .section(extra_at, len(28) as u64)
+        .read_to_end(&mut extra)?;
+    if name.is_empty() || extra.len() < len(28) {
+        return not_here;
+    }
+    // The header in the list has the same fields, and a few more. Which system made the archive is
+    // only there, so this takes the one with the fewest consequences.
+    let mut h = [0; 46];
+    h[6..32].copy_from_slice(&header[4..30]);
+    let Ok(mut e) = entry(&h, &name, &extra, |_, _| Ok(at), names) else {
+        return Ok((None, data));
+    };
+    let mut end = data.saturating_add(e.packed);
+    if e.flags & 8 != 0 {
+        // The checksum follows the data, and so do the sizes if they are not here.
+        let sizes = if e.packed == 0 {
+            find_sizes(source, data)?
+        } else {
+            sizes_at(source, data, end)?
+        };
+        if let Some(s) = sizes {
+            e.crc = e.crc.map(|_| s.crc);
+            (e.packed, e.size, end) = (s.packed, s.size, s.end);
+            e.entry.size = Some(e.size);
+        } else if e.packed == 0 {
+            // Everything up to the end of the file, which must fail in the end.
+            end = source.len.max(data);
+            (e.packed, e.size) = (end - data, u64::MAX);
+            e.entry.size = None;
+        }
+        e.entry.packed_size = Some(e.packed);
+    }
+    Ok((Some(e), end))
+}
+
+/// What can follow the data of an entry.
+struct Sizes {
+    crc: u32,
+    packed: u64,
+    size: u64,
+    /// Where this ends.
+    end: u64,
+}
+
+/// Reads the sizes at `at`, if they are those of the data from `data` up to there.
+fn sizes_at(source: &Source, data: u64, at: u64) -> Result<Option<Sizes>> {
+    let mut h = Vec::new();
+    source.section(at, 24).read_to_end(&mut h)?;
+    let Some(h) = h.strip_prefix(&SIZES.to_le_bytes()) else {
+        return Ok(None);
+    };
+    // The sizes can have 32 or 64 bits. Only the right place has the right one.
+    let packed = at - data;
+    let mut f = Fields(h);
+    if let (Ok(crc), Ok(p), Ok(size)) = (f.u32(), f.u32(), f.u32())
+        && p as u64 == packed
+    {
+        let (size, end) = (size as u64, at + 16);
+        return Ok(Some(Sizes {
+            crc,
+            packed,
+            size,
+            end,
+        }));
+    }
+    let mut f = Fields(h);
+    if let (Ok(crc), Ok(p), Ok(size)) = (f.u32(), f.u64(), f.u64())
+        && p == packed
+    {
+        let end = at + 24;
+        return Ok(Some(Sizes {
+            crc,
+            packed,
+            size,
+            end,
+        }));
+    }
+    Ok(None)
+}
+
+/// Finds the sizes behind data that starts here.
+fn find_sizes(source: &Source, data: u64) -> Result<Option<Sizes>> {
+    let mut pos = data;
+    let is_sizes = |b: &[u8]| b.starts_with(&SIZES.to_le_bytes());
+    while let Some((at, _)) = find(source, pos, is_sizes)? {
+        if let Some(sizes) = sizes_at(source, data, at)? {
+            return Ok(Some(sizes));
+        }
+        pos = at + 1;
+    }
+    Ok(None)
+}
+
+/// Finds the next place from `pos` on where `is_it` is true for at least 4 bytes, and returns it
+/// with these 4 bytes as a number. They start with `P`, as all signatures.
+fn find(source: &Source, pos: u64, is_it: impl Fn(&[u8]) -> bool) -> Result<Option<(u64, u32)>> {
+    let mut data = source.section(pos, source.len);
+    let mut buf = Vec::new();
+    // It is mostly right here, so this starts with a few bytes.
+    data.by_ref().take(16).read_to_end(&mut buf)?;
+    let mut start = pos;
+    let mut len = buf.len();
+    let mut n = len;
+    loop {
+        let found = buf[..len].windows(4).position(|b| b[0] == b'P' && is_it(b));
+        if let Some(i) = found {
+            let b = [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]];
+            return Ok(Some((start + i as u64, u32::from_le_bytes(b))));
+        }
+        if n == 0 {
+            return Ok(None);
+        }
+        // A signature can start in the last bytes.
+        let done = len.saturating_sub(3);
+        buf.copy_within(done..len, 0);
+        start += done as u64;
+        len -= done;
+        buf.resize(1 << 16, 0);
+        n = data.read(&mut buf[len..])?;
+        len += n;
+    }
+}
+
+/// Counts the memory for an entry. The list for the caller has it once more.
+fn spend(memory: &mut ListMemory, e: &ZipEntry) -> Result<()> {
+    memory.spend_for::<ZipEntry>(1)?;
+    memory.spend(2 * e.entry.memory())
 }
 
 fn read_entries(
@@ -193,10 +435,18 @@ fn read_entries(
         let mut rest = vec![0; len(28) + len(30) + len(32)];
         input.exact(&mut rest)?;
         let (name, rest) = rest.split_at(len(28));
-        let e = entry(&h, name, &rest[..len(30)], d.base, names)?;
-        // The list for the caller has it once more.
-        memory.spend_for::<ZipEntry>(1)?;
-        memory.spend(2 * e.entry.memory())?;
+        let place = |disk: u32, start: u64| {
+            if d.is_split {
+                place_in(source, disk, start)
+            } else if disk != 0 && disk != 0xFFFF {
+                Err(source.missing_volume())
+            } else {
+                let place = start.checked_add(d.base);
+                place.ok_or(Error::Corrupt("impossible place of an entry"))
+            }
+        };
+        let e = entry(&h, name, &rest[..len(30)], place, names)?;
+        spend(memory, &e)?;
         entries.push(e);
     }
     if (entries.len() as u64) < d.count {
@@ -205,11 +455,13 @@ fn read_entries(
     Ok(())
 }
 
+/// Reads a header of the list. `place` finds out where the entry is, from the number of the file
+/// and the place in it.
 fn entry(
     h: &[u8; 46],
     name: &[u8],
     extra: &[u8],
-    base: u64,
+    place: impl FnOnce(u32, u64) -> Result<u64>,
     names: &mut Names,
 ) -> Result<ZipEntry> {
     let mut f = Fields(&h[4..]);
@@ -299,9 +551,6 @@ fn entry(
             _ => {}
         }
     }
-    if disk != 0 && disk != 0xFFFF {
-        return unsupported("ZIP archives in several files");
-    }
 
     let system = made_by >> 8;
     if system == 0 {
@@ -331,9 +580,7 @@ fn entry(
         e.set_attributes(attributes);
     }
     e.encrypted = flags & 1 != 0;
-    let start = start
-        .checked_add(base)
-        .ok_or(Error::Corrupt("impossible place of an entry"))?;
+    let start = place(disk, start)?;
     Ok(ZipEntry {
         entry: e,
         method,

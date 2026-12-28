@@ -38,7 +38,8 @@ zip.finish()?;
 | 7z | yes | no |
 | RAR, from version 3 on | yes | no |
  
-Archives that are split into several files cannot be read yet.
+Archives that are split into several files can be read, too: `album.7z.001` and the like for every
+format, RAR archives, and ZIP archives with `album.z01`. Opening one of the files finds the others.
 
 They are in one library because they share a lot: ZIP and gzip both use DEFLATE, and xz and 7z both
 use LZMA2. RAR files can only be read, because the license of the official RAR source code does not
@@ -72,7 +73,8 @@ other programs. For writing encrypted archives, a library that experts have chec
   official format, so that other programs can open them.
 - Archives larger than the memory of the computer.
 - Verify the checksums that archives contain.
-- Say when a part of an archive is missing, and still list and unpack the rest.
+- Say when a part of an archive is missing, and still list and unpack the rest. A ZIP archive does not
+  need its list of files for this, but a 7z archive does.
 - Read names in old encodings. Japanese ones are recognized, and a program can choose others.
 - When unpacking, a program can decide what happens to files that exist, go on after a damaged file,
   show the progress, and stop.

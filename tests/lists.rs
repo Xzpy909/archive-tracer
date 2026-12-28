@@ -146,13 +146,16 @@ fn damaged_lists() {
     let third = good.len() - 22 - 2 * 47;
     let mut file = good.clone();
     file[third] = 0;
-    check("header.zip", file, 2);
-    // Two are missing, but the end still knows about them.
+    // The others are found without the list.
+    check("header.zip", file, 4);
+    // Two are missing in the list, but the end still knows about them.
     let mut file = good.clone();
     file.drain(third..third + 2 * 47);
     let at = file.len() - 10;
     file[at] -= 2 * 47;
-    check("short.zip", file, 2);
+    check("short.zip", file, 4);
+    check("no-list.zip", good[..good.len() - 22 - 4 * 47].to_vec(), 4);
+    check("no-end.zip", good[..good.len() - 22].to_vec(), 4);
 
     // Between the first and the second file, where nothing looks wrong.
     let rar = std::fs::read(common::data("rar5.rar")).unwrap();
@@ -183,6 +186,53 @@ fn damaged_lists() {
     let end = tar.iter().rposition(|b| *b != 0).unwrap();
     tar.truncate(end.next_multiple_of(512) - 512 - 100);
     check("cut.tar", tar, count - 1);
+}
+
+/// Programs that write a ZIP archive to a pipe put the sizes behind the data.
+#[test]
+fn cut_off_zip_with_sizes_behind_data() {
+    let crc = 0xCBF4_3926u32.to_le_bytes();
+    let entry = |name: &[u8], size: u32| {
+        let mut b = b"PK\x03\x04\x14\0\x08\0".to_vec();
+        b.extend([0; 10]);
+        b.extend([size.to_le_bytes(); 2].concat());
+        b.extend([name.len() as u8, 0, 0, 0]);
+        b.extend(name);
+        b.extend(b"123456789PK\x07\x08");
+        b.extend(crc);
+        b.extend([9u32.to_le_bytes(); 2].concat());
+        b
+    };
+    // Some only have the checksum there.
+    let file = [entry(b"a", 0), entry(b"b", 9), entry(b"c", 0)].concat();
+    let read = |archive: &Archive, i| {
+        let mut data = Vec::new();
+        let mut walk = archive.read_entry(i).unwrap();
+        walk.read_to_end(&mut data).map(|_| data)
+    };
+    let mut archive = open(file.clone()).unwrap();
+    let e = archive.known_entries().unwrap();
+    assert_eq!(paths(e), ["a", "b", "c"]);
+    assert!(e.iter().all(|e| e.size == Some(9)));
+    for i in 0..3 {
+        assert_eq!(read(&archive, i).unwrap(), b"123456789");
+    }
+    // Nobody knows where the last one ends now.
+    let mut archive = open(file[..file.len() - 10].to_vec()).unwrap();
+    assert_eq!(archive.known_entries().unwrap()[2].size, None);
+    assert!(read(&archive, 1).is_ok() && read(&archive, 2).is_err());
+}
+
+/// Everything in front of the place where the data ends can be used.
+#[test]
+fn small_cut_off_tar() {
+    let tar = std::fs::read(common::data("ustar.tar.gz")).unwrap();
+    for part in [2, 5] {
+        let mut archive = open(tar[..tar.len() / part].to_vec()).unwrap();
+        assert_eq!(archive.format(), Format::TarGz);
+        assert!(archive.known_entries().unwrap().len() > 2);
+        assert!(archive.entries().is_err());
+    }
 }
 
 /// More entries than the number in the end has bits for, and something behind the last one.

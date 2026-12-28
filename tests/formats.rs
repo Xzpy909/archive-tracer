@@ -177,7 +177,9 @@ fn joined_files() {
         };
         let data = read(one.clone()).unwrap();
         assert!(read(two).unwrap() == data.repeat(2));
-        assert!(read([&one[..], b"rubbish"].concat()).is_err());
+        // Something else behind it is ignored, but not if it is in front of another part.
+        assert!(read([&one[..], b"rubbish"].concat()).unwrap() == data);
+        assert!(read([&one[..], b"rubbish", &one].concat()).is_err());
     }
 }
 

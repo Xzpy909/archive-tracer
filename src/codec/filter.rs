@@ -88,6 +88,8 @@ pub(crate) struct Filtered<R> {
     ready: usize,
     end: usize,
     eof: bool,
+    /// An error to return after the data before it.
+    failed: Option<io::Error>,
 }
 
 impl<R: Read> Filtered<R> {
@@ -101,6 +103,7 @@ impl<R: Read> Filtered<R> {
             ready: 0,
             end: 0,
             eof: false,
+            failed: None,
         }
     }
 
@@ -112,15 +115,18 @@ impl<R: Read> Filtered<R> {
 impl<R: Read> Read for Filtered<R> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         while self.pos == self.ready && !(self.eof && self.pos == self.end) {
+            if let Some(e) = self.failed.take() {
+                return Err(e);
+            }
             self.buf.copy_within(self.ready..self.end, 0);
             self.end -= self.ready;
             (self.pos, self.ready) = (0, 0);
-            while self.end < SIZE && !self.eof {
+            while self.end < SIZE && !self.eof && self.failed.is_none() {
                 match self.src.read(&mut self.buf[self.end..]) {
                     Ok(0) => self.eof = true,
                     Ok(n) => self.end += n,
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                    Err(e) => return Err(e),
+                    Err(e) => self.failed = Some(e),
                 }
             }
             self.ready = self.filter.apply(&mut self.buf[..self.end]);

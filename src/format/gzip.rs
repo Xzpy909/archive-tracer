@@ -95,6 +95,15 @@ impl<R: Read> Gzip<R> {
         // There can be zeros at the end, or another part.
         while !input.is_at_end()? {
             if input.buf[input.pos] != 0 {
+                input.ensure(2)?;
+                if input.buf[input.pos..input.pos + 2] != [0x1F, 0x8B] {
+                    // Something else can follow, which is not of any use. But if there is another
+                    // part in it, the data before that is damaged.
+                    if input.rest_has(&[0x1F, 0x8B, 8])? {
+                        return corrupt("wrong data between the parts of a gzip file");
+                    }
+                    break;
+                }
                 header(input)?;
                 self.data.decoder().restart();
                 self.data.restart();
