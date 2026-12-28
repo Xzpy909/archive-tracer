@@ -20,6 +20,22 @@ packed with these programs, which are not included:
 - Info-ZIP 3.0
 - GNU tar 1.35
 - gzip
+- bzip2 1.0.8
 - XZ Utils
+- Zstandard 1.5.5
 - 7-Zip 23.01
-- RAR 6.23
+- RAR 4.20, 5.50, 6.23 and 7.12
+- zipfile-zstd 0.0.4 and py7zr 1.1.5, which are packages for Python
+
+
+Published documents
+
+- RFC 8878, which describes Zstandard. The decoder in src/codec/zstd.rs follows it, with its tables.
+- FIPS 197, RFC 2202, RFC 4231 and RFC 6070, which have the values that the tests of the cryptography
+  compare with.
+
+
+Tables
+
+- src/shift_jis.txt has the characters of Windows code page 932. It was made with the codec cp932 of
+  Python.

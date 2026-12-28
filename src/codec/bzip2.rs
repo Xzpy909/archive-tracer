@@ -1,4 +1,4 @@
-//! Unpacks bzip2, which ZIP and 7z can use inside.
+//! Unpacks bzip2, which is also inside of some ZIP and 7z archives.
 
 use super::huffman::{Huffman, MsbReader};
 use super::input::Input;
@@ -20,6 +20,13 @@ const fn crc_table() -> [u32; 256] {
     }
     t
 }
+/// The start of a file, without the digit for the size of the blocks.
+pub(crate) const MAGIC: [u8; 3] = *b"BZh";
+/// Follows after the digit, unless the file is empty.
+pub(crate) const BLOCK: [u8; 6] = [0x31, 0x41, 0x59, 0x26, 0x53, 0x59];
+/// Follows after the last block.
+pub(crate) const END: [u8; 6] = [0x17, 0x72, 0x45, 0x38, 0x50, 0x90];
+
 static CRC: [u32; 256] = crc_table();
 
 /// Reads what a bzip2 stream, or several of them in a row, contain.
@@ -69,9 +76,18 @@ impl<R: Read> Bzip2<R> {
                     self.done = true;
                     return Ok(());
                 }
-                let [b'B', b'Z', b'h', level @ b'1'..=b'9'] = input.array()? else {
-                    return corrupt("not a bzip2 stream");
+                input.ensure(4)?;
+                let [b'B', b'Z', b'h', level @ b'1'..=b'9'] = input.buf[input.pos..input.pos + 4]
+                else {
+                    // Something else can follow, which is not of any use. But if there is another
+                    // stream in it, the data before that is damaged.
+                    if self.first || input.rest_has(&BLOCK)? {
+                        return corrupt("not a bzip2 stream");
+                    }
+                    self.done = true;
+                    return Ok(());
                 };
+                input.pos += 4;
                 self.first = false;
                 self.max_block = (level - b'0') as usize * 100_000;
                 self.stream_crc = 0;

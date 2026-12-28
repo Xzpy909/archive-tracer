@@ -3,8 +3,8 @@
 //! | Format | Read | Write |
 //! |---|---|---|
 //! | ZIP | yes | yes, with [`ZipWriter`] |
-//! | gzip, xz | yes | no |
-//! | tar, also as `.tar.gz` and `.tar.xz` | yes | no |
+//! | gzip, xz, bzip2, Zstandard | yes | no |
+//! | tar, also packed with one of these | yes | no |
 //! | 7z | yes | no |
 //! | RAR, from version 3 on | yes | no |
 //!

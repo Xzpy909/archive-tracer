@@ -17,6 +17,10 @@ enum Naming {
     Zip(String, char),
 }
 
+fn is_program(ending: &str) -> bool {
+    ending.eq_ignore_ascii_case("exe") || ending.eq_ignore_ascii_case("sfx")
+}
+
 impl Naming {
     /// Also returns the number of the file, counted from 0. For `album.zip` that is None.
     fn of(name: &str) -> Option<(Self, Option<usize>)> {
@@ -31,7 +35,10 @@ impl Naming {
         let first = ending.chars().next()?;
         let is_upper = first.is_ascii_uppercase();
         let letter = |c: char| if is_upper { c.to_ascii_uppercase() } else { c };
-        if ending.eq_ignore_ascii_case("rar") {
+        // The first one can be a program that unpacks the archive.
+        let is_program = is_program(ending);
+        if ending.eq_ignore_ascii_case("rar") || is_program {
+            let ending = if is_program { "rar" } else { ending };
             let text = start.trim_end_matches(|c: char| c.is_ascii_digit());
             let digits = &start[text.len()..];
             let end = text.len().checked_sub(5);
@@ -42,7 +49,8 @@ impl Naming {
                 let naming = Naming::Numbers(text.into(), digits.len(), format!(".{ending}"));
                 return Some((naming, Some(index(digits)?)));
             }
-            return Some((Naming::OldRar(start.into(), letter('r')), Some(0)));
+            let r = if is_program { 'r' } else { letter('r') };
+            return Some((Naming::OldRar(start.into(), r), Some(0)));
         }
         if ending.eq_ignore_ascii_case("zip") {
             return Some((Naming::Zip(start.into(), letter('z')), None));
@@ -124,7 +132,20 @@ impl Volumes {
         let Some((naming, index)) = name.and_then(Naming::of) else {
             return Ok(this);
         };
-        let at = |i: usize| path.with_file_name(naming.name(i));
+        let mut first_path = path.with_file_name(naming.name(0));
+        if index == Some(0) {
+            first_path = path.to_owned();
+        } else if naming.name(0).to_ascii_lowercase().ends_with(".rar") && !first_path.is_file() {
+            let programs = ["exe", "sfx"].map(|e| first_path.with_extension(e));
+            first_path = programs
+                .into_iter()
+                .find(|p| p.is_file())
+                .unwrap_or(first_path);
+        }
+        let at = |i: usize| match i {
+            0 => first_path.clone(),
+            _ => path.with_file_name(naming.name(i)),
+        };
         if let Naming::Zip(start, z) = &naming {
             let mut last = path.to_owned();
             if index.is_some() {

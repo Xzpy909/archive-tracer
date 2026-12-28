@@ -2,23 +2,30 @@
 
 mod common;
 
-use archive_tracer::{Archive, EntryKind, ExtractOptions, Format, Limits};
+use archive_tracer::{
+    Archive, EntryKind, Error, ExtractOptions, FileOptions, Format, Limits, OpenOptions, Profile,
+    ZipWriter,
+};
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::io::{Cursor, Read};
 use std::time::{Duration, SystemTime};
 
-const FULL: [(&str, Format); 33] = [
+const FULL: [(&str, Format); 37] = [
     ("info-zip.zip", Format::Zip),
     ("deflate64.zip", Format::Zip),
     ("bzip2.zip", Format::Zip),
     ("lzma.zip", Format::Zip),
     ("xz.zip", Format::Zip),
+    ("zstd.zip", Format::Zip),
     ("ustar.tar.gz", Format::TarGz),
     ("pax.tar.xz", Format::TarXz),
+    ("ustar.tar.bz2", Format::TarBz2),
+    ("ustar.tar.zst", Format::TarZst),
     ("lzma.7z", Format::SevenZ),
     ("lzma2.7z", Format::SevenZ),
     ("ppmd.7z", Format::SevenZ),
     ("bzip2.7z", Format::SevenZ),
+    ("zstd.7z", Format::SevenZ),
     ("deflate64.7z", Format::SevenZ),
     ("bcj2.7z", Format::SevenZ),
     ("delta.7z", Format::SevenZ),
@@ -141,6 +148,8 @@ fn single_files() {
     for (name, inside, format) in [
         ("calypso.txt.gz", "calypso.txt", Format::Gzip),
         ("program.bin.xz", "program.bin", Format::Xz),
+        ("program.bin.bz2", "program.bin", Format::Bzip2),
+        ("calypso.txt.zst", "calypso.txt", Format::Zstd),
     ] {
         let mut archive = common::open(name);
         assert_eq!(archive.format(), format);
@@ -159,15 +168,19 @@ fn single_files() {
     }
 }
 
-/// Several gzip or xz files behind each other count as one.
+/// Several packed files behind each other count as one.
 #[test]
 fn joined_files() {
-    for name in ["calypso.txt.gz", "program.bin.xz"] {
+    for name in [
+        "calypso.txt.gz",
+        "program.bin.xz",
+        "program.bin.bz2",
+        "calypso.txt.zst",
+    ] {
         let one = std::fs::read(common::data(name)).unwrap();
         let two = [&one[..], &one, &[0; 8]].concat();
         let read = |file: Vec<u8>| {
-            let archive =
-                Archive::from_reader(std::io::Cursor::new(file), Limits::default()).unwrap();
+            let archive = Archive::from_reader(Cursor::new(file), Limits::default()).unwrap();
             let mut data = Vec::new();
             archive
                 .read_entry(0)
@@ -183,6 +196,102 @@ fn joined_files() {
     }
 }
 
+/// Zstandard files can have parts for other programs, also at the start.
+#[test]
+fn skipped_frames() {
+    let one = std::fs::read(common::data("calypso.txt.zst")).unwrap();
+    let part = |text: &[u8]| {
+        let size = (text.len() as u32).to_le_bytes();
+        [&[0x53, 0x2A, 0x4D, 0x18], &size, text].concat()
+    };
+    let parts = [part(b"Whiplash"), part(b""), one, part(&[7; 100_000])];
+    let archive = Archive::from_reader(Cursor::new(parts.concat()), Limits::default()).unwrap();
+    assert_eq!(archive.format(), Format::Zstd);
+    let mut data = Vec::new();
+    archive
+        .read_entry(0)
+        .unwrap()
+        .read_to_end(&mut data)
+        .unwrap();
+    assert!(files()["Moonforge/calypso.txt"] == data);
+}
+
+/// A program that unpacks an archive. It has the start of each kind in it, but nothing behind.
+fn program() -> Vec<u8> {
+    let mut program = b"MZ".to_vec();
+    for magic in [
+        &b"7z\xBC\xAF\x27\x1C"[..],
+        b"Rar!\x1A\x07\0",
+        b"Rar!\x1A\x07\x01\0",
+    ] {
+        program.extend([0; 40]);
+        program.extend(magic);
+    }
+    program.extend([0x90; 70_000]);
+    program
+}
+
+#[test]
+fn in_a_program() {
+    for (name, format) in FULL {
+        if !matches!(format, Format::SevenZ | Format::Rar | Format::Zip) {
+            continue;
+        }
+        let file = [program(), std::fs::read(common::data(name)).unwrap()].concat();
+        let options = OpenOptions::default().password(common::password(name));
+        let mut archive = Archive::from_reader(Cursor::new(file.clone()), options).unwrap();
+        assert_eq!(archive.format(), format, "{name}");
+        archive.check_password().unwrap();
+        assert_eq!(
+            archive.entries().unwrap(),
+            common::open(name).entries().unwrap()
+        );
+        let mut left = files();
+        let mut walk = archive.walk().unwrap();
+        while let Some(e) = walk.next_entry().unwrap() {
+            let path = e.path.clone();
+            let mut data = Vec::new();
+            walk.read_to_end(&mut data).unwrap();
+            if let Some(expected) = left.remove(&path) {
+                assert!(expected == data, "{name}: {path}");
+            }
+        }
+        assert!(left.is_empty());
+
+        // Files that are no programs can have an archive somewhere, too.
+        if format != Format::Zip {
+            let result = Archive::from_reader(Cursor::new(file[1..].to_vec()), Limits::default());
+            assert!(matches!(result, Err(Error::UnknownFormat)));
+        }
+    }
+    let result = Archive::from_reader(Cursor::new(program()), Limits::default());
+    assert!(matches!(result, Err(Error::UnknownFormat)));
+}
+
+/// The archive in the program is the outer one.
+#[test]
+fn archive_in_archive_in_a_program() {
+    for name in ["lzma.7z", "rar4.rar", "rar5.rar"] {
+        // The places in the archive are counted from the start of the program, or of the archive.
+        for before in [program(), Vec::new()] {
+            let is_apart = before.is_empty();
+            let mut out = Cursor::new(before);
+            out.set_position(out.get_ref().len() as u64);
+            let mut zip = ZipWriter::new(out).unwrap();
+            let stored = FileOptions::default().profile(Profile::Stored);
+            let inner = std::fs::File::open(common::data(name)).unwrap();
+            zip.add_file(name, &stored, inner).unwrap();
+            let mut file = zip.finish().unwrap().into_inner();
+            if is_apart {
+                file = [program(), file].concat();
+            }
+            let mut archive = Archive::from_reader(Cursor::new(file), Limits::default()).unwrap();
+            assert_eq!(archive.format(), Format::Zip);
+            assert_eq!(archive.entries().unwrap()[0].path, name);
+        }
+    }
+}
+
 /// A ZIP archive can follow a program that unpacks it.
 #[test]
 fn zip_behind_other_data() {
@@ -192,7 +301,7 @@ fn zip_behind_other_data() {
             &std::fs::read(common::data(name)).unwrap(),
         ]
         .concat();
-        let archive = Archive::from_reader(std::io::Cursor::new(file), Limits::default()).unwrap();
+        let archive = Archive::from_reader(Cursor::new(file), Limits::default()).unwrap();
         assert_eq!(archive.format(), Format::Zip);
         let mut walk = archive.walk().unwrap();
         while walk.next_entry().unwrap().is_some() {
@@ -235,7 +344,7 @@ fn extract_everything() {
 #[test]
 fn unknown_files() {
     for data in [&b""[..], b"x", b"Calypso", &[7; 5000]] {
-        let result = Archive::from_reader(std::io::Cursor::new(data.to_vec()), Limits::default());
-        assert!(matches!(result, Err(archive_tracer::Error::UnknownFormat)));
+        let result = Archive::from_reader(Cursor::new(data.to_vec()), Limits::default());
+        assert!(matches!(result, Err(Error::UnknownFormat)));
     }
 }

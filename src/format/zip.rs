@@ -8,6 +8,7 @@ use crate::codec::input::Input;
 use crate::codec::lzma::{LzmaDecoder, Properties};
 use crate::codec::window::{Decoded, Window};
 use crate::codec::xz::Xz;
+use crate::codec::zstd::Zstd;
 use crate::crypto::zip::{ZipAes, ZipCrypto};
 use crate::entry::{Entry, EntryKind, dos_time, unix_time, windows_time};
 use crate::error::{EARLY_END_ZIP, Error, Result, corrupt, unsupported};
@@ -63,9 +64,15 @@ struct Directory {
     is_split: bool,
 }
 
-/// Whether there is an end of an archive, for files that start with something else.
-pub(crate) fn has_end(source: &Source) -> bool {
-    find_directory(source).is_ok()
+/// Where an archive starts that follows something else, if there is one.
+pub(crate) fn find_start(source: &Source) -> Option<u64> {
+    let d = find_directory(source).ok()?;
+    // In front of the first entry can be a program, whose size is not always part of `base`.
+    let first = source.array::<46>(d.start).ok();
+    let first = first.filter(|_| d.size > 0).map_or(0, |h| {
+        u32::from_le_bytes([h[42], h[43], h[44], h[45]]) as u64
+    });
+    Some(d.base + first)
 }
 
 /// The last header of an archive, and where it is.
@@ -619,7 +626,7 @@ pub(crate) fn easiest_encrypted(entries: &[ZipEntry]) -> Option<usize> {
 }
 
 fn has_method(method: u16) -> bool {
-    matches!(method, 0 | 8 | 9 | 12 | 14 | 95)
+    matches!(method, 0 | 8 | 9 | 12 | 14 | 93 | 95)
 }
 
 /// The data of the current entry.
@@ -742,6 +749,7 @@ impl ZipCursor {
                 let p = Properties::from_byte(h[4])?;
                 Box::new(Decoded::new(LzmaDecoder::new(data, p, size), window))
             }
+            93 => Box::new(Zstd::new(data, self.max_memory)?),
             95 => Box::new(Xz::new(data, self.max_memory)),
             m => return unsupported(format!("ZIP compression method {m}")),
         })

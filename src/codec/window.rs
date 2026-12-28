@@ -127,6 +127,22 @@ impl Window {
         }
     }
 
+    /// Adds `n` bytes of `from`, starting at `at`. There must be room for them.
+    #[inline(always)]
+    pub(crate) fn put_from(&mut self, from: &[u8], at: usize, n: usize) {
+        let pos = self.pos;
+        // To copy 16 bytes is faster than to find out how many it are. `SLACK` allows this.
+        if n <= 16
+            && let Some(to) = self.buf.get_mut(pos..pos + 16)
+            && let Some(from) = from.get(at..at + 16)
+        {
+            to.copy_from_slice(from);
+        } else {
+            self.buf[pos..pos + n].copy_from_slice(&from[at..at + n]);
+        }
+        self.pos += n;
+    }
+
     /// Repeats `len` bytes from `distance` back. What does not fit follows after `advance`.
     #[inline(always)]
     #[allow(unsafe_code)]
@@ -218,6 +234,13 @@ impl<D: Decode> Decoded<D> {
     /// Goes on with a decoder that can continue after its end, without the old data.
     pub(crate) fn restart(&mut self) {
         self.window.restart();
+        self.done = false;
+    }
+
+    /// Like `restart`, but with another window.
+    pub(crate) fn restart_with(&mut self, window: Window) {
+        self.window = window;
+        self.read = 0;
         self.done = false;
     }
 

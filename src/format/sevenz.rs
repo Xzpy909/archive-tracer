@@ -10,6 +10,7 @@ use crate::codec::input::Input;
 use crate::codec::lzma::{Lzma2Decoder, LzmaDecoder, Properties};
 use crate::codec::ppmd::{MAX_ORDER, Ppmd7z};
 use crate::codec::window::{Decoded, Window};
+use crate::codec::zstd::Zstd;
 use crate::crypto::aes::Cbc;
 use crate::crypto::sevenz::Properties as AesProperties;
 use crate::entry::{Entry, EntryKind, windows_time};
@@ -19,6 +20,7 @@ use std::io::{self, Read};
 use std::sync::Arc;
 
 pub(crate) const MAGIC: [u8; 6] = *b"7z\xBC\xAF\x27\x1C";
+/// The size of the first header.
 const START: u64 = 32;
 const AES: u64 = 0x06F1_0701;
 
@@ -198,6 +200,8 @@ impl Folder {
                 ))
             }
             0x04_02_02 => Box::new(Bzip2::new(src)),
+            // From versions of 7-Zip that others changed.
+            0x04_F7_11_01 => Box::new(Zstd::new(src, max_memory)?),
             3 => {
                 let &[distance] = p else {
                     return Err(wrong());
@@ -372,9 +376,10 @@ fn read_folder(f: &mut Fields) -> Result<Folder> {
     })
 }
 
-fn read_streams(f: &mut Fields, memory: &mut ListMemory) -> Result<Streams> {
+/// `start` is where the data starts.
+fn read_streams(f: &mut Fields, start: u64, memory: &mut ListMemory) -> Result<Streams> {
     let mut id = f.number()?;
-    let mut pack_start = START;
+    let mut pack_start = start;
     let mut pack_sizes = Vec::new();
     if id == 6 {
         pack_start = pack_start
@@ -589,6 +594,13 @@ fn read_files(f: &mut Fields, memory: &mut ListMemory) -> Result<Vec<File>> {
     }
 }
 
+/// Whether an archive starts here. The checksum shows that it is not only the text to look for in a
+/// program that works with archives.
+pub(crate) fn is_start(data: &[u8]) -> bool {
+    let h = data.first_chunk::<32>();
+    h.is_some_and(|h| h.starts_with(&MAGIC) && h[8..12] == crc32(0, &h[12..]).to_le_bytes())
+}
+
 /// `unnamed` is what to call files without a name. 7-Zip makes them from the output of programs.
 pub(crate) fn read_index(
     source: &Source,
@@ -596,7 +608,8 @@ pub(crate) fn read_index(
     memory: &mut ListMemory,
     unnamed: &str,
 ) -> Result<SevenZIndex> {
-    let h = source.array::<32>(0)?;
+    let archive = source.start();
+    let h = source.array::<32>(archive)?;
     if h[..6] != MAGIC {
         return Err(Error::UnknownFormat);
     }
@@ -614,7 +627,8 @@ pub(crate) fn read_index(
             entries: Vec::new(),
         });
     }
-    let start = offset.checked_add(START).ok_or(crate::error::EARLY_END)?;
+    let data = archive + START;
+    let start = offset.checked_add(data).ok_or(crate::error::EARLY_END)?;
     memory.spend(size)?;
     let header = source.exact_section(start, size);
     let mut header = read_vec(header.map_err(|_| EARLY_END_7Z)?, size)?;
@@ -626,9 +640,9 @@ pub(crate) fn read_index(
     for _ in 0..8 {
         let mut f = Fields(&header);
         match f.number()? {
-            1 => return read_header(&mut f, memory, unnamed),
+            1 => return read_header(&mut f, data, memory, unnamed),
             23 => {
-                let (folders, _) = read_streams(&mut f, memory)?;
+                let (folders, _) = read_streams(&mut f, data, memory)?;
                 let [folder] = &folders[..] else {
                     return wrong_header();
                 };
@@ -660,7 +674,12 @@ pub(crate) fn read_index(
     wrong_header()
 }
 
-fn read_header(f: &mut Fields, memory: &mut ListMemory, unnamed: &str) -> Result<SevenZIndex> {
+fn read_header(
+    f: &mut Fields,
+    data: u64,
+    memory: &mut ListMemory,
+    unnamed: &str,
+) -> Result<SevenZIndex> {
     let mut id = f.number()?;
     if id == 2 {
         // Properties of the archive, none of which are in use.
@@ -671,12 +690,12 @@ fn read_header(f: &mut Fields, memory: &mut ListMemory, unnamed: &str) -> Result
         id = f.number()?;
     }
     if id == 3 {
-        read_streams(f, memory)?;
+        read_streams(f, data, memory)?;
         id = f.number()?;
     }
     let (mut folders, mut streams) = (Vec::new(), Vec::new());
     if id == 4 {
-        (folders, streams) = read_streams(f, memory)?;
+        (folders, streams) = read_streams(f, data, memory)?;
         id = f.number()?;
     }
     let files = match id {

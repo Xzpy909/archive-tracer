@@ -126,6 +126,35 @@ fn rar() {
     assert!(!archive.known_entries().unwrap().is_empty());
 }
 
+/// The first file can be a program that unpacks all of them.
+#[test]
+fn rar_with_a_program() {
+    let f = Folder::new("program");
+    for (first, program, others) in [
+        ("rar4.rar", "rar4.exe", ["rar4.r00", "rar4.r01"]),
+        (
+            "rar5.part01.rar",
+            "rar5.part01.exe",
+            ["rar5.part02.rar", "rar5.part03.rar"],
+        ),
+    ] {
+        let split = |name: &str| fs::read(common::data("split").join(name)).unwrap();
+        fs::write(
+            f.0.join(program),
+            [&b"MZ"[..], &[0; 5000], &split(first)].concat(),
+        )
+        .unwrap();
+        for o in others {
+            fs::write(f.0.join(o), split(o)).unwrap();
+        }
+        for name in [program, others[0], others[1]] {
+            let mut archive = f.open(name).unwrap();
+            assert_eq!(archive.volumes().len(), 3, "{name}");
+            check(&mut archive);
+        }
+    }
+}
+
 #[test]
 fn missing_rar() {
     for (name, lost) in [

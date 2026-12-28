@@ -12,3 +12,4 @@ pub(crate) mod ppmd;
 pub(crate) mod rar;
 pub(crate) mod window;
 pub(crate) mod xz;
+pub(crate) mod zstd;
