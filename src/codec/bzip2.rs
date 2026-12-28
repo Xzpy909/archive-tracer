@@ -237,6 +237,10 @@ impl<R: Read> Read for Bzip2<R> {
                 continue;
             }
             if self.left == 0 {
+                if n > 0 {
+                    // The next block could be damaged, and this must not be lost then.
+                    break;
+                }
                 if self.max_block != 0 && !self.crc != self.block_crc {
                     return Err(Error::Checksum.into());
                 }

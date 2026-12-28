@@ -22,6 +22,12 @@ library may have to be adapted. A change of the last number does not.
   times.
 - `Error::RatioExceeded` is new, and was `Error::LimitExceeded` before. After it, a program can ask,
   and go on with `Archive::set_limits`.
+- `Archive::open` reads archives that are split into several files, from any of them.
+  `Archive::volumes` has their paths, and `Error::MissingVolume` the name of one that is missing.
+- The entries of a ZIP archive can be found without its list, if that is damaged or cut off.
+- What was unpacked before damaged data is not lost any more. This is up to 256 KiB, which could be
+  several files in a `.tar.gz`.
+- Something else behind the data of a gzip or xz file is ignored.
 - Changed: `Error::Encrypted` now means that a password is needed, and that there is none.
 - Changed: `Archive::open_with` and `Archive::from_reader` take `OpenOptions` or, as before, `Limits`.
   `Default::default()` has to say which of them it means.

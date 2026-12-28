@@ -145,6 +145,10 @@ pub(crate) struct Source {
     /// Makes all reading fail.
     pub(crate) stop: Option<Stop>,
     pub(crate) secret: Option<Arc<Secret>>,
+    /// Where each file starts, if the archive is split into files with their own headers.
+    pub(crate) volumes: Arc<Vec<u64>>,
+    /// The name of a file to look for, if there should be more.
+    pub(crate) missing: Option<Arc<str>>,
 }
 
 impl Source {
@@ -155,12 +159,28 @@ impl Source {
             len,
             stop: None,
             secret: None,
+            volumes: Arc::new(vec![0]),
+            missing: None,
         })
     }
 
     /// The password, for something that needs it.
     pub(crate) fn secret(&self) -> Result<&Secret> {
         self.secret.as_deref().ok_or(Error::Encrypted)
+    }
+
+    /// Only one of the files of a split archive, which stays at its place. None if there are not as
+    /// many. If this is not split, there is one.
+    pub(crate) fn volume(&self, number: usize) -> Option<(u64, Source)> {
+        let start = *self.volumes.get(number)?;
+        let end = self.volumes.get(number + 1).copied();
+        let mut volume = self.clone();
+        volume.len = end.unwrap_or(self.len);
+        Some((start, volume))
+    }
+
+    pub(crate) fn missing_volume(&self) -> Error {
+        Error::MissingVolume(self.missing.as_deref().map(str::to_owned))
     }
 
     /// Reads from `start` on, but no more than `len` bytes.

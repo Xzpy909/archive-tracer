@@ -9,7 +9,8 @@ use crate::crypto::rar::{Crypt5, decrypt4};
 use crate::entry::{Entry, EntryKind, dos_time, unix_time, windows_time};
 use crate::error::{AFTER_ERROR, EARLY_END, Error, Result, corrupt, unsupported};
 use crate::names::Names;
-use crate::source::{Budget, Limited, ListMemory, Source};
+use crate::source::{Budget, Limited, ListMemory, Section, Source};
+use std::collections::VecDeque;
 use std::io::{self, Read};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -41,8 +42,9 @@ enum Crypt {
 
 struct RarEntry {
     entry: Entry,
-    /// Where the packed data is.
-    start: u64,
+    /// Where the packed data is, and how long. In a split archive, it can have several parts.
+    parts: Vec<(u64, u64)>,
+    /// The size of all parts.
     packed: u64,
     checksum: Option<Expected>,
     method: Method,
@@ -50,8 +52,17 @@ struct RarEntry {
     dictionary: u64,
     /// Whether this needs the data of the files before it.
     is_solid: bool,
-    /// Whether a part of this is in another file.
-    is_split: bool,
+    /// Whether the data goes on in the next file of a split archive.
+    goes_on: bool,
+    /// Whether the data starts in another file, which was not there.
+    has_no_start: bool,
+}
+
+impl RarEntry {
+    /// Whether some of the data is in a file that is missing.
+    fn is_incomplete(&self) -> bool {
+        self.goes_on || self.has_no_start
+    }
 }
 
 pub(crate) struct RarIndex(Vec<RarEntry>);
@@ -73,7 +84,7 @@ impl RarIndex {
                 !matches!(e.crypt, Crypt::None | Crypt::Unknown)
                     && !matches!(e.method, Method::Unknown(_))
                     && e.packed > 0
-                    && !e.is_split
+                    && !e.is_incomplete()
             })
             .min_by_key(|(_, e)| {
                 let has_check = matches!(e.crypt, Crypt::V5 { crypt, .. } if crypt.has_check());
@@ -88,6 +99,7 @@ impl RarIndex {
 /// Counts the memory for an entry. The list for the caller has it once more.
 fn spend(memory: &mut ListMemory, e: &RarEntry) -> Result<()> {
     memory.spend_for::<RarEntry>(1)?;
+    memory.spend_for::<(u64, u64)>(1)?;
     memory.spend(2 * e.entry.memory())
 }
 
@@ -97,15 +109,71 @@ pub(crate) fn read_index(
     memory: &mut ListMemory,
     names: &mut Names,
 ) -> Result<(RarIndex, Option<Error>)> {
-    let magic = source.array::<8>(0)?;
     let mut entries = Vec::new();
-    let result = if magic == MAGIC5 {
-        read_index5(source, memory, &mut entries)
-    } else {
-        read_index4(source, memory, names, &mut entries)
-    };
+    let result = read_volumes(source, memory, names, &mut entries);
     let damage = super::damage(result, &entries)?;
     Ok((RarIndex(entries), damage))
+}
+
+/// Goes over all files of a split archive. If it is not split, there is only one.
+fn read_volumes(
+    source: &Source,
+    memory: &mut ListMemory,
+    names: &mut Names,
+    entries: &mut Vec<RarEntry>,
+) -> Result<()> {
+    for number in 0.. {
+        let Some((start, volume)) = source.volume(number) else {
+            return Err(source.missing_volume());
+        };
+        let magic = volume.array::<8>(start)?;
+        let goes_on = if magic == MAGIC5 {
+            read_index5(&volume, start, memory, entries)?
+        } else if magic.starts_with(&MAGIC4) {
+            read_index4(&volume, start, memory, names, entries)?
+        } else {
+            return corrupt("a part of the RAR archive is something else");
+        };
+        if !goes_on {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Adds an entry, or puts its data behind that of the last one if it goes on from there.
+fn add(memory: &mut ListMemory, entries: &mut Vec<RarEntry>, e: RarEntry) -> Result<()> {
+    if e.has_no_start
+        && let Some(last) = entries.last_mut().filter(|l| l.goes_on)
+    {
+        if last.entry.path != e.entry.path || last.method != e.method {
+            return corrupt("the parts of a RAR archive do not belong together");
+        }
+        memory.spend_for::<(u64, u64)>(e.parts.len())?;
+        last.parts.extend(e.parts);
+        last.packed = last.packed.saturating_add(e.packed);
+        last.entry.packed_size = Some(last.packed);
+        // Before the last part, this is only for the data in one file.
+        last.checksum = e.checksum;
+        if let (
+            Crypt::V5 {
+                has_hidden_checksum,
+                ..
+            },
+            Crypt::V5 {
+                has_hidden_checksum: is_hidden,
+                ..
+            },
+        ) = (&mut last.crypt, e.crypt)
+        {
+            *has_hidden_checksum = is_hidden;
+        }
+        last.goes_on = e.goes_on;
+        return Ok(());
+    }
+    spend(memory, &e)?;
+    entries.push(e);
+    Ok(())
 }
 
 /// Reads the headers of an archive, which can be encrypted.
@@ -201,17 +269,19 @@ fn is_unsure(crypt: Crypt, source: &Source) -> Result<bool> {
     })
 }
 
+/// Reads the headers in one file. Returns whether another file has to follow.
 fn read_index4(
     source: &Source,
+    start: u64,
     memory: &mut ListMemory,
     names: &mut Names,
     entries: &mut Vec<RarEntry>,
-) -> Result<()> {
+) -> Result<bool> {
     // Before version 3, archives had no mark at their end.
     let mut may_end = true;
     let mut headers = Headers {
         source,
-        pos: MAGIC4.len() as u64,
+        pos: start + MAGIC4.len() as u64,
         crypt: Crypt::None,
         is_unsure: false,
     };
@@ -240,17 +310,16 @@ fn read_index4(
                 data_size = e.packed;
                 if kind == 0x74 {
                     may_end &= !matches!(e.method, Method::Packed(_));
-                    spend(memory, &e)?;
-                    entries.push(e);
+                    add(memory, entries, e)?;
                 }
             }
-            0x7B => return Ok(()),
+            0x7B => return Ok(flags & 1 != 0),
             _ => {}
         }
         headers.skip(data_size)?;
     }
     if may_end && headers.pos <= source.len {
-        Ok(())
+        Ok(entries.last().is_some_and(|e| e.goes_on))
     } else {
         Err(EARLY_END)
     }
@@ -314,7 +383,7 @@ fn entry4(f: &mut Fields, flags: u16, start: u64, names: &mut Names) -> Result<R
     e.encrypted = flags & 4 != 0;
     Ok(RarEntry {
         entry: e,
-        start,
+        parts: vec![(start, packed)],
         packed,
         checksum: Some(Expected::Crc32(crc)),
         method: match (method, version) {
@@ -331,7 +400,8 @@ fn entry4(f: &mut Fields, flags: u16, start: u64, names: &mut Names) -> Result<R
         // The largest one there is. Headers can say less, but this does not cost anything.
         dictionary: 1 << 22,
         is_solid: flags & 0x10 != 0,
-        is_split: flags & 3 != 0,
+        goes_on: flags & 2 != 0,
+        has_no_start: flags & 1 != 0,
     })
 }
 
@@ -411,14 +481,16 @@ fn number(f: &mut Fields) -> Result<u64> {
     corrupt("impossible number in a RAR header")
 }
 
+/// Reads the headers in one file. Returns whether another file has to follow.
 fn read_index5(
     source: &Source,
+    start: u64,
     memory: &mut ListMemory,
     entries: &mut Vec<RarEntry>,
-) -> Result<()> {
+) -> Result<bool> {
     let mut headers = Headers {
         source,
-        pos: MAGIC5.len() as u64,
+        pos: start + MAGIC5.len() as u64,
         crypt: Crypt::None,
         is_unsure: false,
     };
@@ -447,8 +519,7 @@ fn read_index5(
         match kind {
             2 => {
                 let e = entry5(f, extra, flags, headers.pos, data_size)?;
-                spend(memory, &e)?;
-                entries.push(e);
+                add(memory, entries, e)?;
             }
             4 => {
                 let Some(crypt) = crypt5(&mut f, false)? else {
@@ -456,7 +527,7 @@ fn read_index5(
                 };
                 headers.encrypt(crypt)?;
             }
-            5 => return Ok(()),
+            5 => return Ok(number(&mut f)? & 1 != 0),
             _ => {}
         }
         headers.skip(data_size)?;
@@ -581,7 +652,7 @@ fn entry5(
     };
     Ok(RarEntry {
         entry: e,
-        start,
+        parts: vec![(start, packed)],
         packed,
         checksum,
         method: match version {
@@ -592,7 +663,8 @@ fn entry5(
         crypt,
         dictionary,
         is_solid: compression & 0x40 != 0,
-        is_split: header_flags & 0x18 != 0,
+        goes_on: header_flags & 0x10 != 0,
+        has_no_start: header_flags & 8 != 0,
     })
 }
 
@@ -622,6 +694,22 @@ fn exact_times5(mut x: Fields) -> Result<(Option<SystemTime>, Option<SystemTime>
         times[i] = unix_time(seconds[i], nanos.min(999_999_999));
     }
     Ok((times[0], times[1]))
+}
+
+/// The data of a file, from several files of a split archive.
+struct Parts(VecDeque<Section>);
+
+impl Read for Parts {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        while let Some(first) = self.0.front_mut() {
+            let n = first.read(out)?;
+            if n > 0 || out.is_empty() {
+                return Ok(n);
+            }
+            self.0.pop_front();
+        }
+        Ok(0)
+    }
 }
 
 /// Where the data of the current file comes from.
@@ -663,9 +751,15 @@ impl RarCursor {
 
     /// The packed data of an entry, without its encryption.
     fn input(&self, e: &RarEntry) -> Result<DynRead> {
-        let data = self.source.exact_section(e.start, e.packed)?;
+        let parts = e.parts.iter();
+        let parts = parts.map(|p| self.source.exact_section(p.0, p.1));
+        let mut parts = parts.collect::<Result<VecDeque<_>>>()?;
+        let data: DynRead = match parts.len() {
+            1 => Box::new(parts.remove(0).expect("there is one")),
+            _ => Box::new(Parts(parts)),
+        };
         Ok(match e.crypt {
-            Crypt::None => Box::new(data),
+            Crypt::None => data,
             Crypt::V4(salt) => Box::new(decrypt4(data, self.source.secret()?, salt)),
             Crypt::V5 { crypt, iv, .. } => {
                 let key = crypt.key(self.source.secret()?)?;
@@ -705,8 +799,8 @@ impl RarCursor {
         }
         while let Some(i) = todo.pop() {
             let e = &entries[i];
-            if e.is_split {
-                return unsupported("RAR archives in several files");
+            if e.is_incomplete() {
+                return Err(self.source.missing_volume());
             }
             let Method::Packed(version) = e.method else {
                 return corrupt("wrong method of a RAR entry");
@@ -737,8 +831,8 @@ impl RarCursor {
     fn open(&mut self, number: usize) -> Result<()> {
         let index = self.index.clone();
         let e = &index.0[number];
-        if e.is_split {
-            return unsupported("RAR archives in several files");
+        if e.is_incomplete() {
+            return Err(self.source.missing_volume());
         }
         let key = match e.crypt {
             Crypt::V5 {

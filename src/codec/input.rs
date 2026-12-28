@@ -90,6 +90,22 @@ impl<R: Read> Input<R> {
         Ok(self.pos >= self.end)
     }
 
+    /// Whether these bytes are somewhere in the rest, which is read for this.
+    pub(crate) fn rest_has(&mut self, magic: &[u8]) -> Result<bool> {
+        loop {
+            self.ensure(magic.len())?;
+            if self.end < self.pos + magic.len() {
+                return Ok(false);
+            }
+            let data = &self.buf[self.pos..self.end];
+            if data.windows(magic.len()).any(|w| w == magic) {
+                return Ok(true);
+            }
+            // The start of it could be at the end of the buffer.
+            self.pos = self.end + 1 - magic.len();
+        }
+    }
+
     pub(crate) fn byte(&mut self) -> Result<u8> {
         self.ensure(1)?;
         let b = self.buf[self.pos];

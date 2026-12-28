@@ -196,6 +196,8 @@ pub(crate) struct Decoded<D> {
     /// Up to where the data in the window was read.
     read: usize,
     done: bool,
+    /// An error to return after what was unpacked before it.
+    failed: Option<Error>,
 }
 
 impl<D: Decode> Decoded<D> {
@@ -205,6 +207,7 @@ impl<D: Decode> Decoded<D> {
             window,
             read: 0,
             done: false,
+            failed: None,
         }
     }
 
@@ -229,8 +232,14 @@ impl<D: Decode> Read for Decoded<D> {
             if self.done || out.is_empty() {
                 return Ok(0);
             }
+            if let Some(e) = self.failed.take() {
+                return Err(e.into());
+            }
             self.read = self.window.advance()?;
-            self.done = self.decoder.decode(&mut self.window)?;
+            match self.decoder.decode(&mut self.window) {
+                Ok(done) => self.done = done,
+                Err(e) => self.failed = Some(e),
+            }
         }
         let n = out.len().min(self.window.pos - self.read);
         out[..n].copy_from_slice(&self.window.buf[self.read..self.read + n]);

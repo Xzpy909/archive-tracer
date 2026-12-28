@@ -73,6 +73,7 @@ mod extract;
 mod format;
 mod names;
 mod source;
+mod volumes;
 mod zip_writer;
 
 pub use archive::{Archive, Format, OpenOptions, Walk};
