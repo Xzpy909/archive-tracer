@@ -50,3 +50,6 @@ pub use extract::ExtractReport;
 pub use extract_tracer::{Existing, ExtractHandler, ExtractOptions, SkipReason, Stop};
 pub use source::Limits;
 pub use zip_writer::{FileOptions, ZipWriter};
+
+/// The version of this library, such as `1.2.3`. Programs can show it, or write it to a log.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
