@@ -114,6 +114,10 @@ pub struct ZipWriter<W: Write + Seek> {
     current: Option<Current>,
     /// Kept from file to file, as it needs a lot of memory.
     deflate: Option<(Profile, Deflate)>,
+    /// How far `out` was written. This is behind `pos` if a file was discarded.
+    written: u64,
+    /// Cuts off what is behind the position that it gets, if `out` can do that.
+    cut: Option<fn(&mut W, u64) -> io::Result<()>>,
     /// Whether an error left something incomplete behind.
     is_broken: bool,
 }
@@ -121,7 +125,12 @@ pub struct ZipWriter<W: Write + Seek> {
 impl ZipWriter<BufWriter<File>> {
     /// Makes a file for the archive. If there is a file with this name, it is replaced.
     pub fn create(path: impl AsRef<Path>) -> Result<Self> {
-        Self::new(BufWriter::new(File::create(path)?))
+        let mut zip = Self::new(BufWriter::new(File::create(path)?))?;
+        zip.cut = Some(|out, len| {
+            out.flush()?;
+            out.get_ref().set_len(len)
+        });
+        Ok(zip)
     }
 }
 
@@ -137,11 +146,16 @@ impl<W: Write + Seek> ZipWriter<W> {
             paths: HashSet::new(),
             current: None,
             deflate: None,
+            written: 0,
+            cut: None,
             is_broken: false,
         })
     }
 
     /// Adds a file with all data that `data` gives. Returns the size of the data.
+    ///
+    /// If `data` gives an error, or has another size than announced, the archive is as if this file
+    /// was never added, and others can follow.
     pub fn add_file(
         &mut self,
         path: &str,
@@ -149,6 +163,15 @@ impl<W: Write + Seek> ZipWriter<W> {
         mut data: impl Read,
     ) -> Result<u64> {
         self.start_file(path, options)?;
+        let result = self.write_all_of(&mut data);
+        // After an error of `out`, nothing can be saved.
+        if result.is_err() && !self.is_broken {
+            self.discard_file()?;
+        }
+        result
+    }
+
+    fn write_all_of(&mut self, data: &mut impl Read) -> Result<u64> {
         let mut buf = vec![0; 1 << 16];
         let mut size = 0;
         loop {
@@ -159,11 +182,7 @@ impl<W: Write + Seek> ZipWriter<W> {
                     size += n as u64;
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => {
-                    // A part of the file must not look as if it was all of it.
-                    self.is_broken = true;
-                    return Err(e.into());
-                }
+                Err(e) => return Err(e.into()),
             }
         }
         self.end_file()?;
@@ -177,6 +196,29 @@ impl<W: Write + Seek> ZipWriter<W> {
             0o100000 | options.mode.unwrap_or(0o644) & 0o7777,
             options,
         )
+    }
+
+    /// Leaves out the file that was started last, with everything that was written to it. This is
+    /// for data that turns out to be incomplete. Its path can be used again.
+    pub fn discard_file(&mut self) -> Result<()> {
+        self.check()?;
+        let Some(c) = self.current.take() else {
+            return Err(Error::InvalidInput("there is no file to discard".into()));
+        };
+        self.paths.remove(&c.record.path);
+        if c.has_header {
+            self.is_broken = true;
+            self.written = self.written.max(self.pos);
+            self.pos = c.record.start;
+            let end = self.start + self.pos;
+            if let Some(cut) = self.cut {
+                cut(&mut self.out, end)?;
+                self.written = self.pos;
+            }
+            self.out.seek(SeekFrom::Start(end))?;
+            self.is_broken = false;
+        }
+        Ok(())
     }
 
     /// Adds a folder. This is only necessary for folders that are empty, or to keep their details.
@@ -273,16 +315,17 @@ impl<W: Write + Seek> ZipWriter<W> {
         let Some(c) = &mut self.current else {
             return Err(Error::InvalidInput("there is no file to write to".into()));
         };
-        c.record.crc = crc32(c.record.crc, data);
-        c.record.size += data.len() as u64;
-        // Until everything went well, this is not a complete archive.
-        self.is_broken = true;
-        if c.expected_size.is_some_and(|s| s < c.record.size) {
+        let size = c.record.size + data.len() as u64;
+        if c.expected_size.is_some_and(|s| s < size) {
             return Err(Error::InvalidInput(format!(
                 "{:?} is larger than announced",
                 c.record.path
             )));
         }
+        c.record.crc = crc32(c.record.crc, data);
+        c.record.size = size;
+        // Until everything went well, this is not a complete archive.
+        self.is_broken = true;
         let before = c.held.len();
         match &mut self.deflate {
             Some((_, d)) if c.record.is_packed => d.write(data, &mut c.held)?,
@@ -319,13 +362,13 @@ impl<W: Write + Seek> ZipWriter<W> {
         let Some(c) = &mut self.current else {
             return Ok(());
         };
-        self.is_broken = true;
         if c.expected_size.is_some_and(|s| s != c.record.size) {
             return Err(Error::InvalidInput(format!(
                 "{:?} is smaller than announced",
                 c.record.path
             )));
         }
+        self.is_broken = true;
         if c.record.size == 0 {
             c.record.is_packed = false;
         } else if let (true, Some((_, d))) = (c.record.is_packed, &mut self.deflate) {
@@ -357,8 +400,15 @@ impl<W: Write + Seek> ZipWriter<W> {
     /// Writes the list of entries, and returns the writer.
     pub fn finish(mut self) -> Result<W> {
         self.end_file()?;
-        let start = self.pos;
+        let mut start = self.pos;
         let mut buf = Vec::new();
+        if self.written > self.pos {
+            // Data of a discarded file would be behind the end of the archive, where it confuses
+            // other programs. In front of the list of entries, it does no harm.
+            start = self.written;
+            self.pos = start;
+            self.out.seek(SeekFrom::Start(self.start + start))?;
+        }
         for r in &self.records {
             central_header(r, &mut buf);
             if buf.len() > HOLD {

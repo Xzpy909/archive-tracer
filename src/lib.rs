@@ -46,6 +46,7 @@ pub use archive::{Archive, Format, Walk};
 pub use codec::deflate::Profile;
 pub use entry::{Entry, EntryKind};
 pub use error::{Error, Result};
-pub use extract::{ExtractOptions, ExtractReport, SkipReason};
+pub use extract::ExtractReport;
+pub use extract_tracer::{Existing, ExtractHandler, ExtractOptions, SkipReason, Stop};
 pub use source::Limits;
 pub use zip_writer::{FileOptions, ZipWriter};

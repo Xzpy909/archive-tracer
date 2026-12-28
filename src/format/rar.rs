@@ -6,7 +6,7 @@ use crate::codec::rar::{Unpacker, Version};
 use crate::codec::window::Window;
 use crate::entry::{Entry, EntryKind, dos_time, unix_time, windows_time};
 use crate::error::{AFTER_ERROR, EARLY_END, Error, Result, corrupt, unsupported};
-use crate::source::{Budget, Limited, Section, Source, read_vec};
+use crate::source::{Budget, Limited, ListMemory, Section, Source, read_vec};
 use std::io::{self, Read};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -43,17 +43,23 @@ impl RarIndex {
     }
 }
 
-pub(crate) fn read_index(source: &Source) -> Result<RarIndex> {
+/// Counts the memory for an entry. The list for the caller has it once more.
+fn spend(memory: &mut ListMemory, e: &RarEntry) -> Result<()> {
+    memory.spend_for::<RarEntry>(1)?;
+    memory.spend(2 * e.entry.memory())
+}
+
+pub(crate) fn read_index(source: &Source, memory: &mut ListMemory) -> Result<RarIndex> {
     let magic = source.array::<8>(0)?;
     if magic == MAGIC5 {
-        read_index5(source)
+        read_index5(source, memory)
     } else {
-        read_index4(source)
+        read_index4(source, memory)
     }
     .map(RarIndex)
 }
 
-fn read_index4(source: &Source) -> Result<Vec<RarEntry>> {
+fn read_index4(source: &Source, memory: &mut ListMemory) -> Result<Vec<RarEntry>> {
     let mut entries = Vec::new();
     let mut pos = MAGIC4.len() as u64;
     while pos < source.len {
@@ -83,6 +89,7 @@ fn read_index4(source: &Source) -> Result<Vec<RarEntry>> {
                 let e = entry4(&mut f, flags, data_start)?;
                 data_size = e.packed;
                 if kind == 0x74 {
+                    spend(memory, &e)?;
                     entries.push(e);
                 }
             }
@@ -223,7 +230,7 @@ fn number(f: &mut Fields) -> Result<u64> {
     corrupt("impossible number in a RAR header")
 }
 
-fn read_index5(source: &Source) -> Result<Vec<RarEntry>> {
+fn read_index5(source: &Source, memory: &mut ListMemory) -> Result<Vec<RarEntry>> {
     let mut entries = Vec::new();
     let mut pos = MAGIC5.len() as u64;
     while pos < source.len {
@@ -254,7 +261,11 @@ fn read_index5(source: &Source) -> Result<Vec<RarEntry>> {
         f.0 = &f.0[..own_size as usize];
         let data_start = pos + 4 + all;
         match kind {
-            2 => entries.push(entry5(f, extra, flags, data_start, data_size)?),
+            2 => {
+                let e = entry5(f, extra, flags, data_start, data_size)?;
+                spend(memory, &e)?;
+                entries.push(e);
+            }
             4 => return Err(Error::Encrypted),
             5 => break,
             _ => {}

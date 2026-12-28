@@ -12,7 +12,7 @@ use crate::codec::ppmd::{MAX_ORDER, Ppmd7z};
 use crate::codec::window::{Decoded, Window};
 use crate::entry::{Entry, EntryKind, windows_time};
 use crate::error::{Error, Result, corrupt, unsupported};
-use crate::source::{Budget, Source, read_vec, skip};
+use crate::source::{Budget, ListMemory, Source, read_vec, skip};
 use std::io::{self, Read};
 use std::sync::Arc;
 
@@ -47,6 +47,16 @@ impl Folder {
 
     fn size(&self) -> u64 {
         self.sizes[self.main()]
+    }
+
+    fn memory(&self) -> u64 {
+        let coders = self.coders.iter();
+        let coders: usize = coders
+            // Each has a size, too.
+            .map(|c| size_of::<Coder>() + size_of::<u64>() + c.properties.len())
+            .sum();
+        let links = size_of_val(&self.bonds[..]) + size_of_val(&self.packed[..]);
+        (size_of::<Self>() + coders + links) as u64
     }
 
     fn is_encrypted(&self) -> bool {
@@ -313,7 +323,7 @@ fn read_folder(f: &mut Fields) -> Result<Folder> {
     })
 }
 
-fn read_streams(f: &mut Fields) -> Result<Streams> {
+fn read_streams(f: &mut Fields, memory: &mut ListMemory) -> Result<Streams> {
     let mut id = f.number()?;
     let mut pack_start = START;
     let mut pack_sizes = Vec::new();
@@ -344,6 +354,7 @@ fn read_streams(f: &mut Fields) -> Result<Streams> {
         let mut pack_sizes = pack_sizes.into_iter();
         for _ in 0..n {
             let mut folder = read_folder(f)?;
+            memory.spend(folder.memory())?;
             for p in &mut folder.packed {
                 let Some(size) = pack_sizes.next() else {
                     return wrong_header();
@@ -392,6 +403,7 @@ fn read_streams(f: &mut Fields) -> Result<Streams> {
                     return wrong_header();
                 }
                 *c = n as usize;
+                memory.spend_for::<(u64, Option<u32>)>(*c)?;
             }
             id = f.number()?;
         }
@@ -458,8 +470,9 @@ struct File {
     attributes: Option<u32>,
 }
 
-fn read_files(f: &mut Fields) -> Result<Vec<File>> {
+fn read_files(f: &mut Fields, memory: &mut ListMemory) -> Result<Vec<File>> {
     let n = f.count(1)?;
+    memory.spend_for::<File>(n)?;
     let mut files = vec![File::default(); n];
     loop {
         let id = f.number()?;
@@ -526,7 +539,11 @@ fn read_files(f: &mut Fields) -> Result<Vec<File>> {
     }
 }
 
-pub(crate) fn read_index(source: &Source, max_memory: u64) -> Result<SevenZIndex> {
+pub(crate) fn read_index(
+    source: &Source,
+    max_memory: u64,
+    memory: &mut ListMemory,
+) -> Result<SevenZIndex> {
     let h = source.array::<32>(0)?;
     if h[..6] != MAGIC {
         return Err(Error::UnknownFormat);
@@ -546,6 +563,7 @@ pub(crate) fn read_index(source: &Source, max_memory: u64) -> Result<SevenZIndex
         });
     }
     let start = offset.checked_add(START).ok_or(crate::error::EARLY_END)?;
+    memory.spend(size)?;
     let mut header = read_vec(source.exact_section(start, size)?, size)?;
     if crc32(0, &header) != crc {
         return corrupt("wrong checksum of the 7z header");
@@ -555,16 +573,14 @@ pub(crate) fn read_index(source: &Source, max_memory: u64) -> Result<SevenZIndex
     for _ in 0..8 {
         let mut f = Fields(&header);
         match f.number()? {
-            1 => return read_header(&mut f),
+            1 => return read_header(&mut f, memory),
             23 => {
-                let (folders, _) = read_streams(&mut f)?;
+                let (folders, _) = read_streams(&mut f, memory)?;
                 let [folder] = &folders[..] else {
                     return wrong_header();
                 };
                 let size = folder.size();
-                if size > max_memory {
-                    return Err(Error::LimitExceeded("the archive needs too much memory"));
-                }
+                memory.spend(size)?;
                 let unpacked = read_vec(folder.open(source, max_memory)?, size)?;
                 if folder.crc.is_some_and(|c| c != crc32(0, &unpacked)) {
                     return Err(Error::Checksum);
@@ -577,7 +593,7 @@ pub(crate) fn read_index(source: &Source, max_memory: u64) -> Result<SevenZIndex
     wrong_header()
 }
 
-fn read_header(f: &mut Fields) -> Result<SevenZIndex> {
+fn read_header(f: &mut Fields, memory: &mut ListMemory) -> Result<SevenZIndex> {
     let mut id = f.number()?;
     if id == 2 {
         // Properties of the archive, none of which are in use.
@@ -588,17 +604,17 @@ fn read_header(f: &mut Fields) -> Result<SevenZIndex> {
         id = f.number()?;
     }
     if id == 3 {
-        read_streams(f)?;
+        read_streams(f, memory)?;
         id = f.number()?;
     }
     let (mut folders, mut streams) = (Vec::new(), Vec::new());
     if id == 4 {
-        (folders, streams) = read_streams(f)?;
+        (folders, streams) = read_streams(f, memory)?;
         id = f.number()?;
     }
     let files = match id {
         0 => Vec::new(),
-        5 => read_files(f)?,
+        5 => read_files(f, memory)?,
         _ => return wrong_header(),
     };
 
@@ -661,6 +677,9 @@ fn read_header(f: &mut Fields) -> Result<SevenZIndex> {
                 );
             }
         }
+        // The list for the caller has it once more.
+        memory.spend_for::<Option<Place>>(1)?;
+        memory.spend(2 * e.memory())?;
         entries.push(SevenZEntry { entry: e, place });
     }
     if places.next().is_some() {

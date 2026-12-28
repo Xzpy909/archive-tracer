@@ -10,6 +10,8 @@ use std::time::SystemTime;
 const BLOCK: usize = 512;
 /// Long names and the like do not need more than this.
 const MAX_HEADER: u64 = 1 << 24;
+/// No system has paths that are longer than this.
+const MAX_NAME: usize = 1 << 16;
 
 /// Where the archive comes from.
 pub(crate) enum TarSource {
@@ -92,6 +94,13 @@ fn decimal(field: &[u8]) -> Result<u64> {
     v.ok_or(Error::Corrupt("wrong number in a pax header"))
 }
 
+fn name(field: &[u8]) -> Result<String> {
+    if field.len() > MAX_NAME {
+        return Err(Error::LimitExceeded("a name is too long"));
+    }
+    Ok(text(field))
+}
+
 /// Which parts of a file the archive has. All others are zeros.
 type Map = Vec<(u64, u64)>;
 
@@ -125,12 +134,12 @@ impl Pax {
             let (key, value) = (&line[..equals], &line[equals + 1..]);
             let map = |p: &mut Self| p.map.take().unwrap_or_default();
             match key {
-                b"path" => self.path = Some(text(value)),
-                b"linkpath" => self.link = Some(text(value)),
+                b"path" => self.path = Some(name(value)?),
+                b"linkpath" => self.link = Some(name(value)?),
                 b"size" if value.is_empty() => self.size = None,
                 b"size" => self.size = Some(decimal(value)?),
                 b"mtime" => self.modified = time(value),
-                b"GNU.sparse.name" => self.sparse_name = Some(text(value)),
+                b"GNU.sparse.name" => self.sparse_name = Some(name(value)?),
                 b"GNU.sparse.size" | b"GNU.sparse.realsize" => {
                     self.sparse_size = Some(decimal(value)?);
                 }
@@ -324,6 +333,10 @@ impl TarCursor {
         (self.left, self.padding, self.sparse) = (0, 0, None);
         self.src.skip(left)?;
         let mut pax = self.global.clone();
+        // A small archive could have these names for very many entries, so they count as data.
+        let names = [&pax.path, &pax.link, &pax.sparse_name];
+        let len: usize = names.into_iter().flatten().map(String::len).sum();
+        self.budget.spend(len as u64)?;
         let mut long_name = None;
         let mut long_link = None;
         loop {
@@ -336,10 +349,12 @@ impl TarCursor {
                 b'g' => {
                     let data = self.long_header(packed)?;
                     self.global.read(&data)?;
+                    // A map of holes only makes sense for a single file.
+                    self.global.map = None;
                     pax.read(&data)?;
                 }
-                b'L' => long_name = Some(text(until_zero(&self.long_header(packed)?))),
-                b'K' => long_link = Some(text(until_zero(&self.long_header(packed)?))),
+                b'L' => long_name = Some(name(until_zero(&self.long_header(packed)?))?),
+                b'K' => long_link = Some(name(until_zero(&self.long_header(packed)?))?),
                 // The name of the archive.
                 b'V' => {}
                 kind => {
