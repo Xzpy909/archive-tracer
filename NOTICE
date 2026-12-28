@@ -5,6 +5,9 @@ https://github.com/Xzpy909/archive-tracer
 A Rust library that reads common archive formats and writes ZIP. The code for the formats was written
 for this project, and no source code of other archivers is included.
 
+Licensed under the MIT license (LICENSE-MIT) or the Apache License 2.0 (LICENSE-APACHE), whichever
+you prefer.
+
 
 Libraries
 

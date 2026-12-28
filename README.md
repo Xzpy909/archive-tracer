@@ -105,6 +105,8 @@ only other use is to get memory in a way that cannot end the program when there 
 - Tracer Zip, a file manager for archives, is planned as a separate project. It will use both
   libraries.
 
-## Credits
+## License and credits
 
-[NOTICE](NOTICE) has the copyright, and the other projects that this one uses.
+You can use this library under the [MIT license](LICENSE-MIT) or the
+[Apache License 2.0](LICENSE-APACHE), whichever you prefer. [NOTICE](NOTICE) has the copyright, and
+the other projects that this one uses.

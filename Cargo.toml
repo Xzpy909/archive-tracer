@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.88"
 description = "Reads common archive formats (ZIP, gzip, tar, xz, 7z, RAR) and writes ZIP"
 repository = "https://github.com/Xzpy909/archive-tracer"
+license = "MIT OR Apache-2.0"
 readme = "README.md"
 publish = false
 
